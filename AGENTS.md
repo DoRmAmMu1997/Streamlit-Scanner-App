@@ -128,7 +128,7 @@ Reproduce it locally — these are the exact commands; **all must pass**:
 python -m pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt
 
 python -m pre_commit validate-config .pre-commit-config.yaml
-python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=89
+python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=90
 python -m compileall -q app.py backend screeners ui tests
 python -m ruff check app.py backend screeners ui Dependencies tests
 python -m mypy
@@ -151,10 +151,10 @@ so the PostgreSQL fixtures in `tests/conftest.py` run instead of skipping. Local
 skip unless you export the URL for a **test** server; a green local run without it has
 not exercised that lane. See [storage-persistence](docs/architecture/components/storage-persistence.md).
 
-Coverage floor is **89%** (measured ~89.7%). Headroom is deliberately thin, so a
-sizeable untested addition fails the gate rather than quietly eroding the suite.
-The measured set includes `app.py` (QUAL-009); it sits at ~76%, which is the main
-reason the headroom is as tight as it is. `Dependencies/` and `migrations/` remain
+Coverage floor is **90%** (measured ~90.9%; QUAL-010 raised it from 89%). Headroom
+is deliberately thin, so a sizeable untested addition fails the gate rather than
+quietly eroding the suite. The measured set includes `app.py` (QUAL-009); it sits
+at ~77%, which is the main reason the headroom is as tight as it is. `Dependencies/` and `migrations/` remain
 unmeasured on purpose - the first is an interactive credential helper, the second
 is hand-written migrations that the Alembic drift guard covers instead.
 `pre-commit` hooks are **non-rewriting**
@@ -223,7 +223,7 @@ Concurrent agents share one checkout and `main` moves fast, so:
 - **Golden/snapshot tests** (`tests/test_screener_golden_outputs.py`) catch screener output
   drift; regenerate with `UPDATE_GOLDEN=1` (see §7).
 - **UI tests monkeypatch the module that actually reads `st`** (e.g. `ui.health_page.st`).
-- Coverage floor 89% with ~0.7pp of headroom; new code needs tests or it fails the gate.
+- Coverage floor 90% with ~0.9pp of headroom; new code needs tests or it fails the gate.
 - Policy/guard tests are first-class here — see `tests/test_supply_chain_policy.py` and
   `tests/test_scan_storage_migrations.py` for the pattern when you need to lock in an invariant.
 
