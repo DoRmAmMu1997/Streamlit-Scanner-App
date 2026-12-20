@@ -138,6 +138,35 @@ def get_ipo_scoring_state_values(
     return row[0], row[1], row[2], verified
 
 
+def list_ipo_scoring_state_values(
+    session: Session,
+) -> dict[int, tuple[int, int | None, int | None, dt.datetime | None]]:
+    """Read every issue's scalar scoring state in one query.
+
+    Args:
+        session: Caller-owned read scope.
+
+    Returns:
+        Mapping of issue ID to the same tuple ``get_ipo_scoring_state_values``
+        returns: revision, selected score, evaluated revision, verification time.
+
+    Beginner note:
+        Dashboard renders compare this cheap tuple with a cached evidence
+        snapshot. Every scoring-input writer advances the revision, so an equal
+        tuple proves the cached evidence is still the committed evidence.
+    """
+    rows = session.execute(select(
+        IpoScoringState.issue_id, IpoScoringState.input_revision, IpoScoringState.current_score_id,
+        IpoScoringState.evaluated_revision, IpoScoringState.last_verified_at,
+    )).all()
+    states: dict[int, tuple[int, int | None, int | None, dt.datetime | None]] = {}
+    for issue_id, revision, score_id, evaluated, verified in rows:
+        if verified is not None and verified.tzinfo is None:
+            verified = verified.replace(tzinfo=dt.UTC)
+        states[issue_id] = (revision, score_id, evaluated, verified)
+    return states
+
+
 def select_ipo_current_evaluation(
     session: Session, issue_id: int, score_id: int, *, input_revision: int, verified_at: dt.datetime
 ) -> None:
@@ -375,15 +404,17 @@ def update_ipo_document_row(
     Beginner note:
         Lock the state before changing source or cache authority. Cache/date
         metadata does not change scoring semantics and therefore takes the lock
-        without a scoring revision bump.
+        without a scoring revision bump. The revision advances only once the
+        row is known to exist, so a missing row cannot stale a verified score.
     """
     if not lock_ipo_scoring_state(session, issue_id):
         raise ValueError("IPO issue is missing its scoring state.")
-    if {"document_url", "document_type"}.intersection(values):
-        advance_ipo_scoring_input_revision(session, issue_id)
+    changes_provenance = bool({"document_url", "document_type"}.intersection(values))
     row = get_ipo_document(session, issue_id, document_id)
     if row is None:
         return None
+    if changes_provenance:
+        advance_ipo_scoring_input_revision(session, issue_id)
     for name, value in values.items():
         setattr(row, name, value)
     session.flush()
@@ -442,11 +473,13 @@ def delete_ipo_document_row(session: Session, issue_id: int, document_id: int) -
     Beginner note:
         Take the state write boundary before subordinate deletion. A failed
         retention/foreign-key check rolls back the revision too; immutable score
-        receipts retain the URLs they originally used."""
-    advance_ipo_scoring_input_revision(session, issue_id)
+        receipts retain the URLs they originally used. An idempotent delete of a
+        missing row takes the lock but leaves the revision (and score) alone."""
+    lock_ipo_scoring_state(session, issue_id)
     row = get_ipo_document(session, issue_id, document_id)
     if row is None:
         return False
+    advance_ipo_scoring_input_revision(session, issue_id)
     session.delete(row)
     session.flush()
     return True
@@ -691,11 +724,13 @@ def update_ipo_subscription_row(
 
     Beginner note:
         Even editing an older observation conservatively invalidates verification.
-        State locks precede row writes, and rollback restores both changes."""
-    advance_ipo_scoring_input_revision(session, issue_id)
+        State locks precede row writes, and rollback restores both changes. A
+        missing row returns None without advancing the revision."""
+    lock_ipo_scoring_state(session, issue_id)
     row = get_ipo_subscription(session, issue_id, subscription_id)
     if row is None:
         return None
+    advance_ipo_scoring_input_revision(session, issue_id)
     for name, value in values.items():
         setattr(row, name, value)
     session.flush()
@@ -717,11 +752,13 @@ def delete_ipo_subscription_row(
 
     Beginner note:
         Removing the latest row makes an older capture authoritative. The revision
-        must advance even though this operation inserts no replacement evidence."""
-    advance_ipo_scoring_input_revision(session, issue_id)
+        must advance even though this operation inserts no replacement evidence.
+        An idempotent delete of a missing row leaves the revision unchanged."""
+    lock_ipo_scoring_state(session, issue_id)
     row = get_ipo_subscription(session, issue_id, subscription_id)
     if row is None:
         return False
+    advance_ipo_scoring_input_revision(session, issue_id)
     session.delete(row)
     session.flush()
     return True

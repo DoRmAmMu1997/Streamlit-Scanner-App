@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -306,12 +307,14 @@ class _FakeLoader:
     """Stand-in for the cached snapshot loader with a clear() seam."""
 
     def __init__(self, snapshot: IpoDashboardSnapshot) -> None:
-        """Serve one canned snapshot and count cache invalidations."""
+        """Serve one canned snapshot and count builds and cache invalidations."""
         self.snapshot = snapshot
         self.cleared = 0
+        self.calls = 0
 
     def __call__(self) -> IpoDashboardSnapshot:
         """Return the canned snapshot like the cached loader."""
+        self.calls += 1
         return self.snapshot
 
     def clear(self) -> None:
@@ -386,11 +389,14 @@ def test_rescore_button_runs_the_service_audits_and_refreshes(monkeypatch) -> No
     monkeypatch.setattr(ipo_page, "_load_snapshot", loader)
     monkeypatch.setattr(ipo_page, "rescore_issue", _rescore)
     monkeypatch.setattr(ipo_page, "record_audit_event", _record_audit)
+    monkeypatch.setattr(ipo_page, "list_issues", lambda: [SimpleNamespace(id=1), SimpleNamespace(id=2)])
 
     ipo_page._render_ipo_page(can_rescore=True, user_email="admin@example.com")
 
     assert rescored == [1, 2]
     assert loader.cleared == 0
+    # The click needs only issue IDs; the full snapshot is built once, after it.
+    assert loader.calls == 1
     assert audits[0]["user_email"] == "admin@example.com"
     assert audits[0]["metadata"]["skipped_unchanged"] == 2
     assert any("Re-score complete" in message for message in fake_st.successes)
@@ -413,11 +419,24 @@ def test_rescore_failures_are_counted_never_raised(monkeypatch) -> None:
     monkeypatch.setattr(ipo_page, "_load_snapshot", loader)
     monkeypatch.setattr(ipo_page, "rescore_issue", _rescore)
     monkeypatch.setattr(ipo_page, "record_audit_event", lambda **_kwargs: True)
+    monkeypatch.setattr(ipo_page, "list_issues", lambda: [SimpleNamespace(id=1), SimpleNamespace(id=2)])
 
     ipo_page._render_ipo_page(can_rescore=True, user_email="admin@example.com")
 
     assert any("1 failed" in message for message in fake_st.successes)
     assert any("1 evaluated" in message for message in fake_st.successes)
+
+
+def test_unverified_issues_are_reported_instead_of_crashing_the_page(monkeypatch) -> None:
+    """Beginner note: a racing issue is omitted with a warning, not a traceback."""
+    fake_st = _FakeStreamlit()
+    snapshot = IpoDashboardSnapshot(generated_at=_SCORED_AT, rows=(_row(issue_id=1),), unverified_issue_ids=(7,))
+    monkeypatch.setattr(ipo_page, "st", fake_st)
+    monkeypatch.setattr(ipo_page, "_load_snapshot", _FakeLoader(snapshot))
+
+    ipo_page._render_ipo_page(can_rescore=False)
+
+    assert any("could not be verified" in message for message in fake_st.warnings)
 
 def test_snapshot_loader_checks_current_state_every_call(monkeypatch) -> None:
     """Beginner note: a global TTL hid other sessions' writes and clock expiry."""

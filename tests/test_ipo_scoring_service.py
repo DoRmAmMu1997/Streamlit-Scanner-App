@@ -12,28 +12,20 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
-import hashlib
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 import pytest
+from ipo_scoring_support import AS_OF as _AS_OF
+from ipo_scoring_support import issue_data as _issue_data
+from ipo_scoring_support import profile_data as _profile_data
+from ipo_scoring_support import scored_issue as _scored_issue
 
-from backend.ipo.manual_extraction import (
-    IpoAmountUnit,
-    IpoManualExtractionData,
-    IpoManualPeriodData,
-    IpoPeerValuationData,
-    IpoShareUnit,
-)
 from backend.ipo.models import (
     Confidence,
     IpoDocumentData,
-    IpoDocumentParseStatus,
     IpoEnrichmentSignalData,
     IpoEnrichmentSignalType,
-    IpoIssueData,
-    IpoIssueType,
     IpoStatus,
     IpoSubscriptionData,
 )
@@ -51,9 +43,6 @@ from backend.ipo.scoring.service import (
     compute_inputs_fingerprint,
     rescore_issue,
 )
-from backend.storage.ipo_repository import update_ipo_document_cache_if_source_matches
-
-_AS_OF = dt.datetime(2026, 7, 13, 12, 0, tzinfo=dt.UTC)
 
 
 def _input_revision(session, issue_id: int) -> int:
@@ -67,126 +56,6 @@ def _input_revision(session, issue_id: int) -> int:
     state = get_ipo_scoring_state_values(session, issue_id)
     assert state is not None
     return state[0]
-
-
-def _issue_data(**overrides: Any) -> IpoIssueData:
-    """Build the reusable issue payload used by the scenarios below."""
-    values: dict[str, Any] = {
-        "company_name": "Example Ltd",
-        "issue_type": IpoIssueType.MAINBOARD,
-        "status": IpoStatus.RHP_FILED,
-        "source_confidence": Confidence.HIGH,
-        "price_band_low": Decimal("230"),
-        "price_band_high": Decimal("242"),
-    }
-    values.update(overrides)
-    return IpoIssueData(**values)
-
-
-def _profile_data(source_document_id: int) -> IpoManualExtractionData:
-    """Build one complete healthy-company submission in crore INR."""
-    periods = tuple(
-        IpoManualPeriodData(
-            period_end=dt.date(year, 3, 31),
-            revenue=Decimal(str(100 * (year - 2022))),
-            revenue_page=10,
-            ebitda=Decimal(str(25 * (year - 2022))),
-            ebitda_page=10,
-            pat=Decimal(str(12 * (year - 2022))),
-            pat_page=10,
-            profit_before_tax=Decimal(str(15 * (year - 2022))),
-            profit_before_tax_page=10,
-            finance_cost=Decimal("2"),
-            finance_cost_page=10,
-        )
-        for year in (2023, 2024, 2025)
-    )
-    return IpoManualExtractionData(
-        source_document_id=source_document_id,
-        financial_amount_unit=IpoAmountUnit.CRORE_INR,
-        issue_amount_unit=IpoAmountUnit.CRORE_INR,
-        equity_share_unit=IpoShareUnit.CRORE_SHARES,
-        periods=periods,
-        net_worth=Decimal("180"),
-        net_worth_page=11,
-        total_debt=Decimal("20"),
-        total_debt_page=11,
-        cash=Decimal("30"),
-        cash_page=11,
-        cash_flow_from_operations=Decimal("40"),
-        cash_flow_from_operations_page=11,
-        equity_shares=Decimal("1.8"),
-        equity_shares_page=12,
-        eps=Decimal("20"),
-        eps_page=12,
-        nav_book_value=Decimal("100"),
-        nav_book_value_page=12,
-        objects_of_issue="Capacity expansion and repayment of borrowings.",
-        objects_of_issue_page=13,
-        fresh_issue_amount=Decimal("300"),
-        fresh_issue_amount_page=13,
-        ofs_amount=Decimal("100"),
-        ofs_amount_page=13,
-        promoter_holding_pre_issue=Decimal("72"),
-        promoter_holding_pre_issue_page=14,
-        promoter_holding_post_issue=Decimal("58"),
-        promoter_holding_post_issue_page=14,
-        total_assets=Decimal("260"),
-        total_assets_page=15,
-        current_liabilities=Decimal("40"),
-        current_liabilities_page=15,
-        post_issue_equity_shares=Decimal("2"),
-        post_issue_equity_shares_page=15,
-        peers=(
-            IpoPeerValuationData(
-                company_name="Peer One Ltd",
-                source_page=16,
-                metrics={"pe": Decimal("25")},
-            ),
-        ),
-    )
-
-
-def _scored_issue(file_session_factory, data_dir: Path):
-    """Create an issue with a verified cached RHP and one manual revision."""
-    issue = create_issue(_issue_data(), session_factory=file_session_factory)
-    document = create_document(
-        issue.id,
-        IpoDocumentData(
-            document_type="rhp",
-            document_url="https://www.sebi.gov.in/filings/example-rhp.html",
-            source_confidence=Confidence.HIGH,
-        ),
-        session_factory=file_session_factory,
-    )
-    pdf_bytes = b"%PDF-1.7\nscoring service fixture\n%%EOF"
-    digest = hashlib.sha256(pdf_bytes).hexdigest()
-    absolute_path = data_dir / "ipo" / "documents" / f"{digest}.pdf"
-    absolute_path.parent.mkdir(parents=True)
-    absolute_path.write_bytes(pdf_bytes)
-    with file_session_factory() as session:
-        assert update_ipo_document_cache_if_source_matches(
-            session,
-            issue.id,
-            document.id,
-            expected_document_url=document.document_url,
-            expected_document_type=document.document_type,
-            values={
-                "content_sha256": digest,
-                "downloaded_at": dt.datetime(2026, 7, 1, 8, tzinfo=dt.UTC),
-                "file_path": f"ipo/documents/{digest}.pdf",
-                "page_count": None,
-                "parse_status": IpoDocumentParseStatus.PENDING.value,
-            },
-        )
-    submit_manual_extraction(
-        issue.id,
-        _profile_data(document.id),
-        entered_by_email="admin@example.com",
-        data_dir=data_dir,
-        session_factory=file_session_factory,
-    )
-    return issue
 
 
 def test_rescore_persists_a_complete_ipo_006_evaluation(
@@ -298,8 +167,12 @@ def test_legacy_claimed_fingerprint_cannot_certify_invented_scorecard(
     assert legacy.result.score != score_ipo(legitimate).score
     with file_session_factory() as session:
         state_before = get_ipo_scoring_state_values(session, issue.id)
-    with pytest.raises(IpoValidationError, match="payload"):
+    with pytest.raises(IpoValidationError, match="payload") as mismatch:
         rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    # Operators need an actionable remedy, not just "payload differs": the same
+    # error also fires when scoring output changes without a model-version bump.
+    assert getattr(mismatch.value, "code", None) == "ipo_receipt_derivation_changed"
+    assert "SCREENER_MODEL_VERSION" in str(mismatch.value)
     with file_session_factory() as session:
         assert get_ipo_scoring_state_values(session, issue.id) == state_before
     assert repository.list_evaluations(issue.id, session_factory=file_session_factory) == [legacy]
@@ -934,3 +807,273 @@ def test_enrichment_freshness_refresh_does_not_duplicate_evaluation(
     assert second.evaluation is not None
     assert first.evaluation is not None
     assert second.evaluation.score_id == first.evaluation.score_id
+
+
+# --- Review follow-up regressions (PR #150 review) -------------------------------------------
+
+
+@pytest.mark.parametrize("operation", ["document_row", "document_delete", "subscription_update", "subscription_delete"])
+def test_noop_storage_writers_keep_the_verified_revision(file_session_factory, tmp_path: Path, operation) -> None:
+    """A write that changes no row must not stale the current score.
+
+    Beginner note:
+        These writers used to advance the revision before their parent-scoped
+        lookup, so an idempotent delete (returning False) or an update of a
+        missing row committed a revision bump and flipped a fresh score to
+        "Historical". They must still take the state lock first (lock order).
+    """
+    from backend.ipo.scoring.service import get_current_evaluation
+    from backend.storage import ipo_repository as storage
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    with file_session_factory() as session:
+        before = _input_revision(session, issue.id)
+    missing_id = 999_999
+    with file_session_factory() as session:
+        if operation == "document_row":
+            assert storage.update_ipo_document_row(session, issue.id, missing_id, {"document_type": "rhp"}) is None
+        elif operation == "document_delete":
+            assert storage.delete_ipo_document_row(session, issue.id, missing_id) is False
+        elif operation == "subscription_update":
+            assert storage.update_ipo_subscription_row(
+                session, issue.id, missing_id, {"qib_multiple": Decimal("30")}
+            ) is None
+        else:
+            assert storage.delete_ipo_subscription_row(session, issue.id, missing_id) is False
+    with file_session_factory() as session:
+        assert _input_revision(session, issue.id) == before
+    assert get_current_evaluation(issue.id, as_of=_AS_OF, session_factory=file_session_factory).fresh
+
+
+def test_missing_scoring_state_is_not_reported_as_a_retryable_conflict(
+    file_session_factory, tmp_path: Path, monkeypatch
+) -> None:
+    """A permanent integrity gap must fail once with a non-retryable error.
+
+    Beginner note:
+        A missing state row used to raise the retryable conflict error, so the
+        service retried it three times and the job told operators to "retry
+        later" - which could never succeed.
+    """
+    from backend.ipo import repository
+    from backend.ipo.models import IpoValidationError
+    from backend.ipo.scoring import service
+    from backend.ipo.scoring.state import IpoScoringConflictError
+    from backend.storage.models import IpoScoringState
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    with file_session_factory() as session:
+        state = session.get(IpoScoringState, issue.id)
+        assert state is not None
+        session.delete(state)
+    calls = []
+    real = service.load_ipo_scoring_snapshot
+
+    def counting_load(*args, **kwargs):
+        """Count snapshot attempts so a hidden retry loop is visible."""
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service, "load_ipo_scoring_snapshot", counting_load)
+    with pytest.raises(IpoValidationError, match="scoring state is missing") as error:
+        rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    assert not isinstance(error.value, IpoScoringConflictError)
+    assert calls == [1]
+    with pytest.raises(IpoValidationError, match="scoring state is missing"):
+        repository.load_ipo_scoring_snapshot(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+
+
+def test_unchanged_rescore_reuses_history_without_a_failing_insert(
+    file_session_factory, tmp_path: Path, monkeypatch
+) -> None:
+    """An unchanged re-run must find its receipt before attempting an INSERT.
+
+    Beginner note:
+        Relying on the unique index alone made every unchanged issue raise a
+        unique violation inside a savepoint on every run. PostgreSQL logs each
+        one as an ERROR and burns a sequence value, which buries real problems.
+    """
+    from backend.ipo import repository
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    first = rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+
+    def no_insert(*_args, **_kwargs):
+        """Fail loudly if the unchanged path still attempts an insert."""
+        raise AssertionError("unchanged rescore attempted an INSERT")
+
+    monkeypatch.setattr(repository, "insert_ipo_evaluation", no_insert)
+    second = rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    assert second.status == "skipped_unchanged"
+    assert second.evaluation == first.evaluation
+
+
+def test_scoring_conflict_retries_pause_between_attempts(
+    file_session_factory, tmp_path: Path, monkeypatch
+) -> None:
+    """Bounded retries must back off instead of spinning through all attempts.
+
+    Beginner note:
+        Immediate retries let one burst of committing writers use up the whole
+        three-attempt budget in milliseconds. The pause is injected so this
+        test records it without actually sleeping.
+    """
+    from backend.ipo.scoring import service, state
+    from backend.ipo.scoring.state import IpoScoringConflictError
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    pauses: list[float] = []
+    monkeypatch.setattr(state, "_sleep", pauses.append)
+
+    def always_conflict(*_args, **_kwargs):
+        """Model a writer that commits during every snapshot attempt."""
+        raise IpoScoringConflictError("snapshot conflict")
+
+    monkeypatch.setattr(service, "load_ipo_scoring_snapshot", always_conflict)
+    with pytest.raises(IpoScoringConflictError):
+        rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    assert pauses == list(state.RETRY_BACKOFF_SECONDS[1:])
+    pauses.clear()
+    with pytest.raises(IpoScoringConflictError):
+        service.get_current_evaluation(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    assert pauses == list(state.RETRY_BACKOFF_SECONDS[1:])
+
+
+_RECEIPT_GOLDEN = Path(__file__).parent / "golden" / "ipo" / "scored_issue_receipt.json"
+_RECEIPT_SCORE_FIELDS = (
+    "business_quality", "financial_growth", "return_ratios", "valuation", "qib_subscription",
+    "promoter_quality", "gmp_sentiment", "total_score", "contributions_json", "breakdown_json",
+    "missing_data_json", "reasons_json",
+)
+_RECEIPT_RECOMMENDATION_FIELDS = (
+    "recommendation", "recommendation_type", "confidence", "reasons_json", "missing_data_json",
+    "source_documents_json", "caution_flags_json",
+)
+
+
+def test_scored_receipt_changes_only_with_a_model_version_bump(file_session_factory, tmp_path: Path) -> None:
+    """Pin the derived receipt so scoring drift fails CI instead of production.
+
+    Beginner note:
+        Publication refuses to reuse a stored receipt whose payload differs from
+        the freshly derived one, and the unique index blocks inserting a second
+        receipt for the same model version and fingerprint. So changing reason
+        text or verdict logic WITHOUT bumping SCREENER_MODEL_VERSION would wedge
+        every unchanged issue in production. This golden makes that a test
+        failure. After an intentional change, bump the version and run
+        ``UPDATE_GOLDEN=1 python -m pytest tests/test_ipo_scoring_service.py``,
+        then review the JSON diff.
+    """
+    import json
+    import os
+
+    from backend.storage.ipo_repository import get_ipo_evaluation_rows
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    outcome = rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    assert outcome.evaluation is not None
+    with file_session_factory() as session:
+        rows = get_ipo_evaluation_rows(session, issue.id, outcome.evaluation.score_id)
+        assert rows is not None
+        score, recommendation = rows
+        receipt = json.loads(json.dumps({
+            "score": {name: getattr(score, name) for name in _RECEIPT_SCORE_FIELDS},
+            "recommendation": {name: getattr(recommendation, name) for name in _RECEIPT_RECOMMENDATION_FIELDS},
+        }, default=str, sort_keys=True))
+    actual = {"model_version": SCREENER_MODEL_VERSION, "receipt": receipt}
+    if os.environ.get("UPDATE_GOLDEN"):
+        _RECEIPT_GOLDEN.parent.mkdir(parents=True, exist_ok=True)
+        _RECEIPT_GOLDEN.write_text(json.dumps(actual, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        pytest.skip("Rewrote the IPO receipt golden; rerun without UPDATE_GOLDEN to verify.")
+    golden = json.loads(_RECEIPT_GOLDEN.read_text(encoding="utf-8"))
+    if golden["model_version"] != SCREENER_MODEL_VERSION:
+        pytest.fail("SCREENER_MODEL_VERSION changed: regenerate the IPO receipt golden with UPDATE_GOLDEN=1 "
+                    "and review the diff.")
+    assert actual["receipt"] == golden["receipt"], (
+        "The derived IPO receipt changed without a SCREENER_MODEL_VERSION bump; stored receipts would no "
+        "longer verify. Bump the model version, then regenerate this golden with UPDATE_GOLDEN=1."
+    )
+
+
+def test_dashboard_reuses_verified_snapshots_until_state_changes(
+    file_session_factory, tmp_path: Path, monkeypatch
+) -> None:
+    """Repeat renders reuse detached evidence only while the state is unchanged.
+
+    Beginner note:
+        Every scoring-input writer advances ``input_revision``, so an unchanged
+        state tuple proves the cached evidence is still current. A write must
+        force a reload, and time-derived freshness (GMP expiry) must still be
+        recomputed at each render's own clock even while the cache is warm.
+    """
+    from backend.ipo.dashboard import build_dashboard_snapshot
+    from backend.ipo.scoring import service
+
+    issue = _scored_issue(file_session_factory, tmp_path)
+    signal = IpoEnrichmentSignalData(signal_type=IpoEnrichmentSignalType.GMP, captured_at=_AS_OF,
+        query_text="Example Ltd IPO GMP", payload=({"title": "GMP report"},), parsed_value=Decimal("25"),
+        quarantined=False, confidence=Confidence.LOW, source_policy="serpapi-low-confidence-v2")
+    record_enrichment_signals(issue.id, [signal], session_factory=file_session_factory)
+    rescore_issue(issue.id, as_of=_AS_OF, session_factory=file_session_factory)
+    loads = []
+    real = service.load_ipo_scoring_snapshot
+
+    def counting_load(*args, **kwargs):
+        """Count evidence assemblies to prove when the cache is used."""
+        loads.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(service, "load_ipo_scoring_snapshot", counting_load)
+    first = build_dashboard_snapshot(now=_AS_OF, session_factory=file_session_factory)
+    second = build_dashboard_snapshot(now=_AS_OF, session_factory=file_session_factory)
+    assert len(loads) == 1
+    assert first.rows == second.rows and not second.rows[0].evaluation_stale
+
+    threshold = _AS_OF + dt.timedelta(days=5)
+    expired = build_dashboard_snapshot(now=threshold + dt.timedelta(microseconds=1),
+                                       session_factory=file_session_factory)
+    assert len(loads) == 1, "time-only expiry must not need a reload"
+    assert expired.rows[0].evaluation_stale
+
+    update_issue(issue.id, _issue_data(price_band_high=Decimal("300")), session_factory=file_session_factory)
+    changed = build_dashboard_snapshot(now=_AS_OF, session_factory=file_session_factory)
+    assert len(loads) == 2
+    assert changed.rows[0].evaluation_stale
+
+
+def test_dashboard_isolates_per_issue_conflicts_and_deletions(
+    file_session_factory, tmp_path: Path, monkeypatch
+) -> None:
+    """One racing issue must not take down the whole dashboard.
+
+    Beginner note:
+        The page used to let a per-issue ``IpoScoringConflictError`` (three
+        back-to-back conflicts) or ``IpoNotFoundError`` (deleted after the
+        inventory read) escape, so a single race replaced every row with a
+        traceback. Deleted issues now drop out; conflicted ones are listed as
+        unverified instead of being shown with an uncertified verdict.
+    """
+    from backend.ipo.dashboard import build_dashboard_snapshot
+    from backend.ipo.repository import IpoNotFoundError
+    from backend.ipo.scoring import service, state
+    from backend.ipo.scoring.state import IpoScoringConflictError
+
+    monkeypatch.setattr(state, "_sleep", lambda _seconds: None)
+    healthy = _scored_issue(file_session_factory, tmp_path)
+    conflicted = create_issue(_issue_data(company_name="Busy Ltd"), session_factory=file_session_factory)
+    deleted = create_issue(_issue_data(company_name="Gone Ltd"), session_factory=file_session_factory)
+    real = service.load_ipo_scoring_snapshot
+
+    def racing_load(issue_id, **kwargs):
+        """Simulate a writer storm on one issue and a deletion race on another."""
+        if issue_id == conflicted.id:
+            raise IpoScoringConflictError("snapshot conflict")
+        if issue_id == deleted.id:
+            raise IpoNotFoundError("deleted after inventory")
+        return real(issue_id, **kwargs)
+
+    monkeypatch.setattr(service, "load_ipo_scoring_snapshot", racing_load)
+    snapshot = build_dashboard_snapshot(now=_AS_OF, session_factory=file_session_factory)
+    assert [row.issue_id for row in snapshot.rows] == [healthy.id]
+    assert snapshot.unverified_issue_ids == (conflicted.id,)

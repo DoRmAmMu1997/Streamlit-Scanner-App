@@ -282,6 +282,8 @@ def test_build_snapshot_denormalizes_stored_state_per_issue(monkeypatch) -> None
         "list_enrichment_signals",
         lambda *_args, **_kwargs: [],
     )
+    # No cached state: every row comes from the stubbed current reader below.
+    monkeypatch.setattr(dashboard, "list_scoring_states", lambda **_kwargs: {})
     monkeypatch.setattr(
         dashboard, "get_current_evaluation",
         lambda issue_id, **_kwargs: SimpleNamespace(
@@ -347,6 +349,7 @@ def test_newer_evidence_marks_the_displayed_evaluation_stale(
     monkeypatch.setattr(
         dashboard, "list_enrichment_signals", lambda *_args, **_kwargs: []
     )
+    monkeypatch.setattr(dashboard, "list_scoring_states", lambda **_kwargs: {})
     monkeypatch.setattr(
         dashboard, "get_current_evaluation",
         lambda *_args, **_kwargs: SimpleNamespace(

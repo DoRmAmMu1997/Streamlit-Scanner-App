@@ -1,0 +1,153 @@
+{
+  "model_version": "ipo-013-v3",
+  "receipt": {
+    "recommendation": {
+      "caution_flags_json": [
+        {
+          "evidence": "Fresh issue INR 3000000000.00 is part of the offer.",
+          "name": "entirely_ofs_weak_growth",
+          "status": "not_triggered"
+        },
+        {
+          "evidence": "P/E 12.10 is 0.48x the peer median 25.00, within the 1.5x limit.",
+          "name": "very_expensive_valuation",
+          "status": "not_triggered"
+        },
+        {
+          "evidence": "Issue is not in its subscription window yet.",
+          "name": "weak_qib_demand_near_close",
+          "status": "not_evaluable"
+        },
+        {
+          "evidence": "Operating cash flow INR 400000000.00 against latest PAT INR 360000000.00 shows no profit/cash divergence.",
+          "name": "negative_operating_cash_flow_despite_profits",
+          "status": "not_triggered"
+        },
+        {
+          "evidence": "Leverage within limits (debt_to_equity 0.11, net_debt_to_ebitda -0.13).",
+          "name": "high_debt_without_debt_reduction_use",
+          "status": "not_triggered"
+        },
+        {
+          "evidence": "No litigation web signals collected (enrichment absent).",
+          "name": "litigation_or_auditor_red_flag",
+          "status": "not_evaluable"
+        },
+        {
+          "evidence": "Latest PAT INR 360000000.00 is not a loss.",
+          "name": "loss_making_no_credible_path",
+          "status": "not_triggered"
+        }
+      ],
+      "confidence": "low",
+      "missing_data_json": [
+        "qib_subscription",
+        "gmp_sentiment"
+      ],
+      "reasons_json": [
+        "Business quality: EBITDA margin 25.00 -> 100, PAT margin 12.00 -> 75, CFO/PAT 1.11 -> 100, interest coverage 23.50 -> 100; factor 93.75/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Financial growth: revenue CAGR 73.21 -> 100, PAT CAGR 73.21 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Return ratios: ROE 20.00 -> 100, ROCE 21.36 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Valuation: P/E 12.10 vs peer pe median 25.00 = 0.48x premium -> 100; factor 100.00/100. Skipped: EV/EBITDA unusable: no positive peer ev_ebitda metrics on file. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "QIB subscription: not scored; no demand snapshot captured for this issue yet.",
+        "Promoter quality: post-issue promoter holding 58.00% -> 80, offer-for-sale share 0.25 of issue -> 60; factor 70.00/100. Source: sha256 de9dc0d163e1.",
+        "GMP sentiment: not scored; no recent parseable grey-market observations (low-confidence web source; never overrides document evidence)."
+      ],
+      "recommendation": "Recommended",
+      "recommendation_type": "Apply confidently and consider holding if allotted",
+      "source_documents_json": [
+        "https://www.sebi.gov.in/filings/example-rhp.html"
+      ]
+    },
+    "score": {
+      "breakdown_json": [
+        {
+          "evidence_reason": "Business quality: EBITDA margin 25.00 -> 100, PAT margin 12.00 -> 75, CFO/PAT 1.11 -> 100, interest coverage 23.50 -> 100; factor 93.75/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+          "factor": "business_quality",
+          "missing": false,
+          "normalized_score": "93.75",
+          "weight": 25,
+          "weighted_contribution": "23.44"
+        },
+        {
+          "evidence_reason": "Financial growth: revenue CAGR 73.21 -> 100, PAT CAGR 73.21 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+          "factor": "financial_growth",
+          "missing": false,
+          "normalized_score": "100.00",
+          "weight": 20,
+          "weighted_contribution": "20.00"
+        },
+        {
+          "evidence_reason": "Return ratios: ROE 20.00 -> 100, ROCE 21.36 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+          "factor": "return_ratios",
+          "missing": false,
+          "normalized_score": "100.00",
+          "weight": 15,
+          "weighted_contribution": "15.00"
+        },
+        {
+          "evidence_reason": "Valuation: P/E 12.10 vs peer pe median 25.00 = 0.48x premium -> 100; factor 100.00/100. Skipped: EV/EBITDA unusable: no positive peer ev_ebitda metrics on file. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+          "factor": "valuation",
+          "missing": false,
+          "normalized_score": "100.00",
+          "weight": 15,
+          "weighted_contribution": "15.00"
+        },
+        {
+          "evidence_reason": "QIB subscription: not scored; no demand snapshot captured for this issue yet.",
+          "factor": "qib_subscription",
+          "missing": true,
+          "normalized_score": null,
+          "weight": 10,
+          "weighted_contribution": "0.00"
+        },
+        {
+          "evidence_reason": "Promoter quality: post-issue promoter holding 58.00% -> 80, offer-for-sale share 0.25 of issue -> 60; factor 70.00/100. Source: sha256 de9dc0d163e1.",
+          "factor": "promoter_quality",
+          "missing": false,
+          "normalized_score": "70.00",
+          "weight": 10,
+          "weighted_contribution": "7.00"
+        },
+        {
+          "evidence_reason": "GMP sentiment: not scored; no recent parseable grey-market observations (low-confidence web source; never overrides document evidence).",
+          "factor": "gmp_sentiment",
+          "missing": true,
+          "normalized_score": null,
+          "weight": 5,
+          "weighted_contribution": "0.00"
+        }
+      ],
+      "business_quality": "93.75",
+      "contributions_json": {
+        "business_quality": "23.44",
+        "financial_growth": "20.00",
+        "gmp_sentiment": "0.00",
+        "promoter_quality": "7.00",
+        "qib_subscription": "0.00",
+        "return_ratios": "15.00",
+        "valuation": "15.00"
+      },
+      "financial_growth": "100.00",
+      "gmp_sentiment": null,
+      "missing_data_json": [
+        "qib_subscription",
+        "gmp_sentiment"
+      ],
+      "promoter_quality": "70.00",
+      "qib_subscription": null,
+      "reasons_json": [
+        "Business quality: EBITDA margin 25.00 -> 100, PAT margin 12.00 -> 75, CFO/PAT 1.11 -> 100, interest coverage 23.50 -> 100; factor 93.75/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Financial growth: revenue CAGR 73.21 -> 100, PAT CAGR 73.21 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Return ratios: ROE 20.00 -> 100, ROCE 21.36 -> 100; factor 100.00/100. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "Valuation: P/E 12.10 vs peer pe median 25.00 = 0.48x premium -> 100; factor 100.00/100. Skipped: EV/EBITDA unusable: no positive peer ev_ebitda metrics on file. Source: ratio engine ipo-ratio-v1, sha256 de9dc0d163e1.",
+        "QIB subscription: not scored; no demand snapshot captured for this issue yet.",
+        "Promoter quality: post-issue promoter holding 58.00% -> 80, offer-for-sale share 0.25 of issue -> 60; factor 70.00/100. Source: sha256 de9dc0d163e1.",
+        "GMP sentiment: not scored; no recent parseable grey-market observations (low-confidence web source; never overrides document evidence)."
+      ],
+      "return_ratios": "100.00",
+      "total_score": "80.44",
+      "valuation": "100.00"
+    }
+  }
+}

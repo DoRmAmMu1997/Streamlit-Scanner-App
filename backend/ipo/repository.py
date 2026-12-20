@@ -89,6 +89,7 @@ from backend.ipo.models import (
 from backend.ipo.scoring.recommendation import build_recommendation
 from backend.ipo.scoring.score_model import score_ipo
 from backend.ipo.scoring.state import (
+    IpoReceiptDerivationChangedError,
     IpoScoringConflictError,
     IpoScoringSnapshot,
     IpoScoringStateRecord,
@@ -114,6 +115,7 @@ from backend.storage.ipo_repository import (
     get_ipo_document_by_record_hash,
     get_ipo_document_by_url,
     get_ipo_evaluation_rows,
+    get_ipo_evaluation_rows_by_fingerprint,
     get_ipo_extraction_proposal,
     get_ipo_extraction_proposal_by_semantic_fingerprint,
     get_ipo_financial,
@@ -142,6 +144,7 @@ from backend.storage.ipo_repository import (
     list_ipo_financial_rows,
     list_ipo_issue_rows,
     list_ipo_manual_extraction_rows,
+    list_ipo_scoring_state_values,
     list_ipo_subscription_rows,
     list_unclaimed_ipo_issues_by_company_name,
     lock_ipo_scoring_state,
@@ -1059,6 +1062,7 @@ def load_ipo_scoring_snapshot(
     Raises:
         IpoNotFoundError: If the issue does not exist.
         IpoScoringConflictError: If committed writes changed the bundle.
+        IpoValidationError: If the issue has no scoring state row (not retryable).
         ValueError: If the injected clock is naive.
 
     Beginner note:
@@ -1079,7 +1083,8 @@ def load_ipo_scoring_snapshot(
         if issue_row is None:
             raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
         if before is None:
-            raise IpoScoringConflictError("IPO scoring state is missing.")
+            # A permanent integrity gap, not a race: a retry can never succeed.
+            raise IpoValidationError("IPO scoring state is missing.")
         profile_row = get_latest_ipo_manual_extraction(session, issue_id)
         subscription_row = get_latest_ipo_subscription(session, issue_id)
         enrichment_rows = list_ipo_enrichment_signal_rows(session, issue_id)
@@ -1148,8 +1153,9 @@ def load_ipo_factor_inputs_snapshot(
 
     Raises:
         IpoNotFoundError: If the issue does not exist or disappears during assembly.
-        IpoScoringConflictError: If the state is missing or changes during this
-            single attempt; callers may reload later without assuming success.
+        IpoScoringConflictError: If the state changes during this single attempt;
+            callers may reload later without assuming success.
+        IpoValidationError: If the issue has no scoring state row (not retryable).
         ValueError: If as_of has no timezone offset.
 
     Beginner note:
@@ -1159,6 +1165,29 @@ def load_ipo_factor_inputs_snapshot(
         attempt so orchestration can share its budget with publication conflicts.
     """
     return load_ipo_scoring_snapshot(issue_id, as_of=as_of, session_factory=session_factory).inputs
+
+
+def list_scoring_states(
+    *, session_factory: SessionFactory = session_scope
+) -> dict[int, IpoScoringStateRecord]:
+    """Return every issue's detached scoring state from one cheap read.
+
+    Args:
+        session_factory: Caller-owned read transaction factory.
+
+    Returns:
+        Mapping of issue ID to its scalar revision/selection/verification state.
+
+    Beginner note:
+        This is the dashboard's cache key. It deliberately reads no evidence:
+        comparing these small tuples tells the caller which issues' detached
+        evidence snapshots are still current without reassembling them.
+    """
+    with session_factory() as session:
+        return {
+            issue_id: IpoScoringStateRecord(*values)
+            for issue_id, values in list_ipo_scoring_state_values(session).items()
+        }
 
 
 _STATUS_ORDER = {
@@ -2843,9 +2872,24 @@ def _evaluate_issue_once(
                 for flag in recommendation.caution_flags
             ],
         }
-        score_row, recommendation_row, inserted = insert_ipo_evaluation(
-            session, issue_id, score_values, recommendation_values
+        # Look up an existing semantic receipt first. Relying on the unique index
+        # alone made every unchanged re-run raise a unique violation inside a
+        # savepoint (logged as an ERROR by PostgreSQL, burning a sequence value).
+        # The IntegrityError path inside insert_ipo_evaluation still settles the
+        # genuine race where two writers insert the same fingerprint at once.
+        existing = (
+            get_ipo_evaluation_rows_by_fingerprint(
+                session, issue_id, model_version=model_version, inputs_fingerprint=inputs_fingerprint
+            )
+            if inputs_fingerprint
+            else None
         )
+        if existing is not None:
+            score_row, recommendation_row, inserted = existing[0], existing[1], False
+        else:
+            score_row, recommendation_row, inserted = insert_ipo_evaluation(
+                session, issue_id, score_values, recommendation_values
+            )
         if expected_revision is not None:
             # A legacy caller can claim the same fingerprint for arbitrary factors.
             # Check full content under the lock before granting that row authority;
@@ -2856,7 +2900,12 @@ def _evaluate_issue_once(
                 score_values=score_values,
                 recommendation_values=recommendation_values,
             ):
-                raise IpoValidationError("Stored IPO evaluation payload does not match current derived evidence.")
+                # Not retryable: the unique index blocks inserting the correct
+                # receipt, so only a model-version bump can resolve the mismatch.
+                raise IpoReceiptDerivationChangedError(
+                    "Stored IPO evaluation payload does not match current derived evidence. If scoring "
+                    "output changed on purpose, bump SCREENER_MODEL_VERSION (backend/ipo/scoring/service.py)."
+                )
             # Check the clock after insertion too: crossing eligibility must
             # roll back the complete outer transaction, including its savepoint.
             if publication_check is not None:

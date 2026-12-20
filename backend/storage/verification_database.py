@@ -64,18 +64,26 @@ def disposable_postgres_database(admin_url: str) -> Iterator[str]:
     except Exception:
         raise RuntimeError("Cannot configure the disposable PostgreSQL verification connection") from None
     created = False
+    # Set when provisioning or the caller's body is already failing, so a
+    # cleanup error never replaces the original (more useful) exception.
+    failure_in_flight = False
     try:
         try:
-            with engine.connect() as connection:
-                connection.exec_driver_sql(f'CREATE DATABASE "{database_name}" TEMPLATE template0')
-                # CREATE is already committed. Track ownership before connection
-                # cleanup can raise so finally still drops our private database.
-                created = True
-        except Exception:
-            raise RuntimeError(
-                "Cannot provision disposable PostgreSQL database; check the explicit test URL and CREATEDB privilege"
-            ) from None
-        yield url.set(database=database_name).render_as_string(hide_password=False)
+            try:
+                with engine.connect() as connection:
+                    connection.exec_driver_sql(f'CREATE DATABASE "{database_name}" TEMPLATE template0')
+                    # CREATE is already committed. Track ownership before connection
+                    # cleanup can raise so finally still drops our private database.
+                    created = True
+            except Exception:
+                raise RuntimeError(
+                    "Cannot provision disposable PostgreSQL database; check the explicit test URL and CREATEDB "
+                    "privilege"
+                ) from None
+            yield url.set(database=database_name).render_as_string(hide_password=False)
+        except BaseException:
+            failure_in_flight = True
+            raise
     finally:
         try:
             if created:
@@ -83,6 +91,11 @@ def disposable_postgres_database(admin_url: str) -> Iterator[str]:
                     with engine.connect() as connection:
                         connection.exec_driver_sql(f'DROP DATABASE "{database_name}" WITH (FORCE)')
                 except Exception:
-                    raise RuntimeError(f"Cannot clean up disposable PostgreSQL database {database_name}") from None
+                    if not failure_in_flight:
+                        raise RuntimeError(
+                            f"Cannot clean up disposable PostgreSQL database {database_name}"
+                        ) from None
+                    # Otherwise keep the in-flight failure as the reported error;
+                    # the generated name still identifies the leftover database.
         finally:
             engine.dispose()

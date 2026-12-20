@@ -291,14 +291,17 @@ def main() -> int:
         Zero after the isolated child completes all source and storage checks.
 
     Raises:
-        SystemExit: The explicit test-server setting is absent or the child fails.
-        subprocess.TimeoutExpired: The child exceeds the 180-second smoke budget.
+        SystemExit: The explicit test-server setting is absent, the child fails,
+            or the child exceeds the 180-second smoke budget.
 
     Beginner note:
         The package creates its normal lazy engine at import time but does not
         connect to it. The child replaces DATABASE_URL with harmless SQLite
         before config import; PostgreSQL writes use only generated databases.
         Failure messages omit connection URLs and raw database exceptions.
+        A timeout kills the child before its cleanup runs, so the exit message
+        names the scratch-database prefix an operator must drop on a
+        long-lived test server (CI's Compose teardown removes them anyway).
     """
     admin_url = os.environ.get("SCANNER_TEST_POSTGRES_ADMIN_URL", "").strip()
     if not admin_url:
@@ -309,11 +312,17 @@ def main() -> int:
         env = os.environ.copy()
         env.update(DATABASE_URL="sqlite://", DATA_DIR=data_dir, ALERT_ENABLED="false")
         # Fixed argv uses this interpreter without a shell; URLs stay in env.
-        completed = subprocess.run(  # nosec B603
-            [sys.executable, "-c", "from backend.storage.verification_smoke import run_image_verification; "
-             "run_image_verification()"],
-            env=env, check=False, timeout=180,
-        )
+        try:
+            completed = subprocess.run(  # nosec B603
+                [sys.executable, "-c", "from backend.storage.verification_smoke import run_image_verification; "
+                 "run_image_verification()"],
+                env=env, check=False, timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            raise SystemExit(
+                "Application image verification timed out after 180 seconds. Its scratch databases may "
+                "remain on the test server: drop databases named scanner_verify_% there."
+            ) from None
         if completed.returncode:
             raise SystemExit(completed.returncode)
     return 0

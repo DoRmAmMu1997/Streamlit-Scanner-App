@@ -88,7 +88,7 @@ def test_invalid_dates_are_fatal():
 
 def test_duplicate_dates_are_fatal():
     frame = _valid_candles()
-    frame.loc[2, "timestamp"] = frame.loc[1, "timestamp"]
+    frame.loc[2, "timestamp"] = frame["timestamp"].loc[1]
 
     report = validate_candles(frame, symbol="DUPLICATE")
 

@@ -44,8 +44,13 @@ rule. Explicit aware `as_of` freezes evaluation time; production checks the
 time-derived fingerprint again before publication. Verification time is actual
 UTC wall time and remains independent of the immutable calculation time.
 
-Current dashboard snapshots rebuild each render with one aware UTC instant.
-Display activity (proposals/cache downloads) may change last_updated without
+Current dashboard snapshots are classified each render with one aware UTC instant.
+Because every scoring-input writer advances the revision, detached evidence may
+be reused while an issue's whole state tuple is unchanged; only the time-derived
+freshness decision is recomputed. A per-issue conflict or deletion is isolated
+from the rest of the page. A receipt-payload mismatch raises the non-retryable
+`IpoReceiptDerivationChangedError`; a golden receipt test makes such drift fail
+CI unless `SCREENER_MODEL_VERSION` is bumped. Display activity (proposals/cache downloads) may change last_updated without
 invalidating scoring. Stale receipts remain visible as history but cannot enter
 actionable recommendation sections or screener ratings. Missing manual evidence
 does not fabricate a score or certify an old pointer. Legacy evaluation APIs

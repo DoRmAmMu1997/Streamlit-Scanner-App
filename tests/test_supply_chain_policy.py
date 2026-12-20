@@ -173,7 +173,7 @@ def test_ci_workflow_runs_quality_and_dependency_security_checks():
 
     assert "permissions:\n  contents: read" in text
     assert "pip install -r requirements.txt -r requirements-dev.txt -c constraints.txt" in text
-    assert 'python-version: ["3.12", "3.13", "3.14"]' in text
+    assert 'python-version: ["3.13", "3.14", "3.15"]' in text
     assert "python -m pre_commit validate-config .pre-commit-config.yaml" in text
     assert (
         "python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui "

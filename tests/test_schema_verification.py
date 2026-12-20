@@ -6,8 +6,24 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
-from test_scan_storage_migrations import _reflect_schema
+
+from backend.storage.schema_verification import reflect_schema
+
+
+def _reflect_schema(engine: Engine) -> dict[str, dict[str, object]]:
+    """Fingerprint a test-owned engine, then dispose it.
+
+    Beginner note:
+        This used to be imported from ``test_scan_storage_migrations``, which
+        coupled two test modules. The production comparator is imported
+        directly; this module keeps its own engine-ownership convention.
+    """
+    try:
+        return reflect_schema(engine)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize(

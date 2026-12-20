@@ -19,9 +19,11 @@ from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
+from ipo_scoring_support import AS_OF as _AS_OF
+from ipo_scoring_support import issue_data as _issue_data
+from ipo_scoring_support import scored_issue as _scored_issue
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from test_ipo_scoring_service import _AS_OF, _issue_data, _scored_issue
 
 from backend.ipo import repository
 from backend.ipo.repository import SessionFactory
