@@ -14,11 +14,17 @@ history. Preserve general scoring revision semantics: enrichment and subscriptio
 changes invalidate scores but do not change this manual generation.
 
 Capture an issue, selected source, latest manual profile and generation together
-under the existing state-first lock before parsing or agent retries. Store the
-original generation separately from model-controlled proposal JSON. Existing
-proposals retain NULL (unknown), distinct from a trusted empty generation of zero.
-Neither a stale nor unknown proposal can be directly approved by a human or bot;
-recovery is fresh source-bound manual review. Semantic duplicates remain duplicates.
+before parsing or agent retries. The capture takes no write lock (it runs on every
+admin-page rerun): it reads the manual generation and scoring revision first, then
+every component, then both scalars again, retrying at most three times if they moved.
+Reading the generation first makes "old generation, newer profile" impossible, and
+saves/approvals keep their locked final recheck. Store the original generation
+separately from model-controlled proposal JSON. Existing proposals retain NULL
+(unknown), distinct from a trusted empty generation of zero. Neither a stale nor
+unknown proposal can be directly approved by a human or bot; recovery is rejecting
+it and drafting a fresh one (re-run extraction) or fresh source-bound manual review.
+Such proposals still hold their document's single pending slot until rejected.
+Semantic duplicates remain duplicates.
 
 Final approval and manual save acquire the issue state lock before reading authority
 inputs. All source mutations, including cache and filing-date updates, share this
@@ -31,8 +37,14 @@ the complete inventory before checking proposal readiness. Unknown/tied chronolo
 a later draft, unknown current manual provenance, conflicting stored terms, or an
 unready current document require review. Never fall back to an older queued source.
 At most one proposal per issue is attempted in one pass; the final transaction
-repeats the same policy. Human review uses an explicit decision for changed terms
-or a noncurrent document, but cannot bypass a stale manual generation.
+repeats the same policy. Human review uses an explicit decision for changed terms,
+a noncurrent document or an unknown prior source, but cannot bypass a stale manual
+generation. `required_authority_acknowledgements` returns each decision with a token
+naming exactly what changes (which document is current, which saved revision, which
+stored and proposed values); the review page renders that list, and approval
+recomputes it under the issue lock and requires every token to have been
+acknowledged. A change that appears after the page rendered (for example a newer RHP)
+yields a token nobody accepted, so approval is refused until the page reloads.
 
 The latest-equivalent term cohort consists of registered DRHP/RHP documents on the
 selected current document's exact filing date. Compare supported non-null

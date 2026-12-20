@@ -269,6 +269,15 @@ suppressed. Review pending proposals under **Admin IPO extraction**. Approval
 rehashes the cached bytes and atomically inserts the manual revision and review
 transition; rejection preserves the attributable review record.
 
+**After deploying IPO-014 (`20260927ipo014`).** Every proposal that was pending
+before the migration has no trusted manual baseline, and a proposal whose
+baseline went stale (a human saved evidence while the agent ran) can never be
+approved either. Each still occupies its document's single pending slot, so
+`--extract` and `--force-extract` keep skipping that document. Reject such
+proposals on the **Admin IPO extraction** page (the page says which ones), then
+re-run `python -m backend.jobs.run_ipo_screener --extract` to draft fresh,
+baseline-bound proposals.
+
 PDF parsing runs in a short-lived spawned worker. The defaults are 60 seconds,
 800 pages, 20 tables per page, 250 rows per table, 50 columns per row, 100,000
 cells per document, 200 characters per cell, 20,000 text characters per page,

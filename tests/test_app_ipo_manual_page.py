@@ -702,6 +702,9 @@ def test_review_section_approves_with_the_reviewer_identity(monkeypatch) -> None
     assert approvals[0]["proposal_id"] == proposal.id
     assert approvals[0]["reviewed_by_email"] == "admin@example.com"
     assert approvals[0]["acknowledged_authority"] == ()
+    assert any("revision #42" in message for message in fake_st.successes)
+    assert any("total\\_debt" in warning for warning in fake_st.warnings)
+    assert fake_st.json_payloads == [dict(proposal.payload)]
 
 
 def test_review_section_passes_back_exactly_the_decisions_it_showed(monkeypatch) -> None:
@@ -736,9 +739,7 @@ def test_review_section_passes_back_exactly_the_decisions_it_showed(monkeypatch)
     ipo_manual_page._render_proposal_review(ADMIN)
 
     assert approvals[0]["acknowledged_authority"] == tuple(decision.token for decision in decisions)
-    assert any("revision #42" in message for message in fake_st.successes)
-    assert any("total\\_debt" in warning for warning in fake_st.warnings)
-    assert fake_st.json_payloads == [dict(proposal.payload)]
+    assert any("chronology" in warning for warning in fake_st.warnings), fake_st.warnings
 
 
 def test_review_section_neutralizes_untrusted_markdown_at_widget_sinks(
@@ -889,8 +890,8 @@ def test_real_copy_clears_every_citation_and_peer_editor_source(monkeypatch) -> 
         text inputs alone would leave old peer citations attached to a new PDF.
         This exercises real widgets and inspects the resulting displayed table.
     """
+    from ipo_manual_support import manual_payload as _payload
     from streamlit.testing.v1 import AppTest
-    from test_ipo_manual_repository import _payload
 
     data = _payload(source_document_id=1)
     profile = SimpleNamespace(**vars(data), id=22, source_content_sha256=f"{1:064x}",
