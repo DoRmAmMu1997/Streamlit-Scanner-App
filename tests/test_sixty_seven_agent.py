@@ -10,6 +10,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
+from backend.ai_cache_integrity import sign_cache_envelope
 from backend.fundamentals.fundamental_agent import AgentRunResult
 from backend.fundamentals.fundamentals_cache import FundamentalsCache
 from backend.sixty_seven import agent as sixty_seven_agent_module
@@ -425,6 +426,139 @@ def test_agent_parses_fenced_json(tmp_path):
     assert agent.verify("DEMO", _candidate()).fall_reason_category == "fundamental"
 
 
+@pytest.mark.parametrize(
+    "link",
+    ["http://127.0.0.1/private", "https://10.0.0.1/report", "file:///report", 123],
+)
+def test_agent_rejects_supplied_unsafe_search_link_without_local_downgrade(tmp_path, link):
+    """Unsafe external URLs must not become apparently valid local evidence.
+
+    Beginner note:
+        The sanitizer used to return None for an unsafe supplied link, and the
+        producer then signed a successful receipt as though that link was local.
+        The research tool now drops such results before the model sees them, so
+        this payload (injected past the tool) exercises the defense-in-depth
+        check: the evaluation must fail once, without a verdict or cache.
+    """
+    payload = _research_payload()
+    payload["search_results"][0]["link"] = link
+    runner = _FakeRunner(_verdict(), research_payload=payload)
+    cache = FundamentalsCache(cache_dir=tmp_path)
+    agent = SixtySevenAgent(model="test-model", cache=cache, runner=runner)
+    candidate = _candidate()
+
+    result = agent.evaluate("DEMO", candidate)
+
+    assert result.verdict is None
+    assert result.error_type == "MalformedResearchEvidence"
+    assert result.provenance.evidence_references == []
+    assert runner.calls == 1
+    assert cache.get_verdict(
+        "DEMO", agent._cache_model_key("DEMO", candidate), candidate.signal_date
+    ) is None
+
+
+@pytest.mark.parametrize("link", ["<omitted>", None, "", "   "])
+def test_agent_preserves_research_without_a_supplied_link(tmp_path, link):
+    """An absent link remains distinct from an externally supplied unsafe URL.
+
+    Beginner note:
+        ``SerpApiClient`` stores a missing or non-string link as ``""`` and
+        keeps the result. Treating that blank as a supplied unsafe URL failed
+        the whole evaluation (no verdict, no cache, re-billed every scan).
+    """
+    payload = _research_payload()
+    if link == "<omitted>":
+        del payload["search_results"][0]["link"]
+    else:
+        payload["search_results"][0]["link"] = link
+    agent = SixtySevenAgent(
+        model="test-model",
+        cache=FundamentalsCache(cache_dir=tmp_path),
+        runner=_FakeRunner(_verdict(), research_payload=payload),
+    )
+
+    result = agent.evaluate("DEMO", _candidate())
+
+    assert result.error_type is None
+    assert result.verdict is not None
+    assert result.provenance.evidence_references[1].sanitized_url is None
+
+
+def test_research_tool_drops_unsafe_links_before_the_model_sees_them(tmp_path, monkeypatch):
+    """One unsafe third-party link must not veto the whole verdict.
+
+    Beginner note:
+        Search results are third-party content. Rejecting the evaluation after
+        the model had already read a result with an unsafe link let any site
+        block a company's verdict. The tool now drops such results up front,
+        keeps blank-link results (no citation), and keeps safe ones.
+    """
+
+    class _SearchClient:
+        def search(self, query, *, max_results):
+            return [
+                SearchResult(query=query, title="Safe", link="https://news.example.com/safe",
+                             source="news.example.com", snippet="Margins improved."),
+                SearchResult(query=query, title="Unsafe", link="http://127.0.0.1/private",
+                             source="internal", snippet="Internal mirror."),
+                SearchResult(query=query, title="No link", link="", source="", snippet="Undated note."),
+            ]
+
+    agent = SixtySevenAgent(
+        model="test-model",
+        cache=FundamentalsCache(cache_dir=tmp_path),
+        runner=_FakeRunner(_verdict()),
+        search_client=_SearchClient(),
+    )
+    monkeypatch.setattr(
+        agent,
+        "_fetch_screener_data",
+        lambda symbol, *, force_refresh: _research_payload(symbol)["screener"],
+    )
+    collector: list[dict[str, Any]] = []
+    token = sixty_seven_agent_module._RESEARCH_COLLECTOR.set(collector)
+    try:
+        response = agent._research_company_impl("DEMO", requested_symbol="DEMO")
+    finally:
+        sixty_seven_agent_module._RESEARCH_COLLECTOR.reset(token)
+
+    assert "127.0.0.1" not in response
+    links = [item["link"] for item in collector[0]["search_results"]]
+    assert "http://127.0.0.1/private" not in links
+    assert "https://news.example.com/safe" in links and "" in links
+    # The surviving results build a receipt without raising: the safe link is
+    # cited, and the blank link is recorded as evidence without a URL.
+    references = sixty_seven_agent_module._research_evidence_references("DEMO", collector[0])
+    assert {reference.sanitized_url for reference in references[1:]} == {"https://news.example.com/safe", None}
+
+
+def test_agent_recomputes_signed_cache_when_reference_url_field_is_missing(tmp_path):
+    """A valid HMAC cannot make an incomplete external reference trustworthy.
+
+    Beginner note:
+        Re-signing the edited envelope ensures this reaches schema validation;
+        signature rejection alone would never catch the missing-field bug.
+    """
+    cache = FundamentalsCache(cache_dir=tmp_path)
+    runner = _FakeRunner(_verdict(confidence=8))
+    agent = SixtySevenAgent(model="test-model", cache=cache, runner=runner)
+    candidate = _candidate()
+    agent.evaluate("DEMO", candidate)
+    cache_key = agent._cache_model_key("DEMO", candidate)
+    envelope = cache.get_verdict("DEMO", cache_key, candidate.signal_date)
+    del envelope["provenance"]["evidence_references"][1]["sanitized_url"]
+    envelope = sign_cache_envelope(envelope, key=agent._cache_signing_key)
+    cache.set_verdict("DEMO", cache_key, candidate.signal_date, envelope)
+    runner.verdict = _verdict(confidence=4)
+
+    result = agent.evaluate("DEMO", candidate)
+
+    assert result.verdict is not None and result.verdict.confidence == 4
+    assert result.provenance.cache_hit is False
+    assert result.provenance.evidence_references[1].sanitized_url == "https://news.example.com/turnaround"
+
+
 def test_agent_caches_verdict_per_symbol_model_and_candidate_context(tmp_path):
     runner = _FakeRunner(_verdict())
     agent = SixtySevenAgent(
@@ -484,6 +618,7 @@ def test_agent_rejects_tampered_cached_receipt_and_recomputes(tmp_path):
     envelope["provenance"]["evidence_references"][1]["sanitized_url"] = (
         "https://news.example.com/turnaround?token=unsafe"
     )
+    envelope = sign_cache_envelope(envelope, key=agent._cache_signing_key)
     cache.set_verdict("DEMO", cache_key, candidate.signal_date, envelope)
     runner.verdict = _verdict(confidence=4)
     runner.calls = 0
@@ -492,6 +627,37 @@ def test_agent_rejects_tampered_cached_receipt_and_recomputes(tmp_path):
 
     assert runner.calls == 1
     assert result.verdict is not None and result.verdict.confidence == 4
+    assert result.provenance.cache_hit is False
+
+
+def test_agent_rejects_unsigned_tampered_cache_and_recomputes(tmp_path):
+    """An edited envelope that was NOT re-signed must fail HMAC verification.
+
+    Beginner note:
+        The schema tests above re-sign their edits to reach provenance parsing.
+        This keeps agent-level coverage that the signature check itself runs:
+        skipping ``verify_cache_envelope`` would let any on-disk edit through.
+    """
+    cache = FundamentalsCache(cache_dir=tmp_path)
+    runner = _FakeRunner(_verdict(confidence=8))
+    agent = SixtySevenAgent(model="test-model", cache=cache, runner=runner)
+    candidate = _candidate()
+
+    agent.evaluate("DEMO", candidate)
+    cache_key = agent._cache_model_key("DEMO", candidate)
+    envelope = cache.get_verdict("DEMO", cache_key, candidate.signal_date)
+    # A schema-valid edit that no receipt cross-check covers, so only the
+    # signature can reject it.
+    envelope["verdict"]["summary"] = "Edited on disk."
+    cache.set_verdict("DEMO", cache_key, candidate.signal_date, envelope)
+    runner.verdict = _verdict(confidence=4)
+    runner.calls = 0
+
+    result = agent.evaluate("DEMO", candidate)
+
+    assert runner.calls == 1
+    assert result.verdict is not None and result.verdict.confidence == 4
+    assert result.verdict.summary != "Edited on disk."
     assert result.provenance.cache_hit is False
 
 
