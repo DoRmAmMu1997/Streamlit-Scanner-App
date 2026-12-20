@@ -19,11 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.14 is the deployment target (Dockerfile); 3.12 is the oldest
+        # 3.15 is the deployment target (Dockerfile); 3.13 is the oldest
         # supported interpreter, and Ruff/mypy target it on every leg
         # (pyproject.toml) so code never needs a newer Python than we support.
         # tests/test_supply_chain_policy.py keeps these three in agreement.
-        python-version: ["3.12", "3.13", "3.14"]
+        python-version: ["3.13", "3.14", "3.15"]
 
     # Each matrix worker owns an isolated server; fixtures create/drop only
     # UUID databases, never the configured maintenance/application database.

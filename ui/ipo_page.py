@@ -10,6 +10,8 @@ same repository-only scoring service the job uses.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import pandas as pd
 import streamlit as st
 
@@ -26,6 +28,7 @@ from backend.ipo.dashboard import (
     section_recommended,
     section_upcoming,
 )
+from backend.ipo.repository import list_issues
 from backend.ipo.scoring.recommendation import (
     APPLY_AND_HOLD,
     APPLY_FOR_LISTING_GAINS,
@@ -224,9 +227,14 @@ def _render_breakdowns(rows: tuple[IpoDashboardRow, ...]) -> None:
 
 
 def _run_rescore_all(
-    snapshot: IpoDashboardSnapshot, user_email: str | None
+    issue_ids: Sequence[int], user_email: str | None
 ) -> dict[str, int]:
     """Re-score every issue through the shared scoring service.
+
+    Args:
+        issue_ids: Inventory IDs to re-score; a full dashboard snapshot is not
+            needed, so the click does not assemble every issue's evidence twice.
+        user_email: Signed-in identity for the audit trail.
 
     Beginner note:
         This is repository work only (no network), so it is safe inside a
@@ -234,9 +242,9 @@ def _run_rescore_all(
         must not abort the button for the rest.
     """
     counts = {"evaluated": 0, "skipped_unchanged": 0, "insufficient_inputs": 0, "failed": 0}
-    for row in snapshot.rows:
+    for issue_id in issue_ids:
         try:
-            outcome = rescore_issue(row.issue_id)
+            outcome = rescore_issue(issue_id)
         except Exception:  # noqa: BLE001 - one issue must not block the rest
             counts["failed"] += 1
         else:
@@ -271,7 +279,7 @@ def _render_ipo_page(*, can_rescore: bool, user_email: str | None = None) -> Non
     )
 
     if can_rescore and st.button("Re-score all issues", key="ipo_rescore_all"):
-        counts = _run_rescore_all(_load_snapshot(), user_email)
+        counts = _run_rescore_all(tuple(issue.id for issue in list_issues()), user_email)
         st.success(
             "Re-score complete: "
             f"{counts['evaluated']} evaluated, "
@@ -282,6 +290,13 @@ def _render_ipo_page(*, can_rescore: bool, user_email: str | None = None) -> Non
 
     snapshot = _load_snapshot()
     st.caption(f"Snapshot generated at {snapshot.generated_at.isoformat()}.")
+    if snapshot.unverified_issue_ids:
+        # Their evidence kept changing (or their state is damaged) during this
+        # render, so no verdict is shown for them rather than an uncertified one.
+        st.warning(
+            f"{len(snapshot.unverified_issue_ids)} issue(s) could not be verified while their evidence "
+            "was changing and are not shown. Refresh the page to try again."
+        )
     choice = st.radio(
         "Verdict filter",
         _VERDICT_FILTERS,
