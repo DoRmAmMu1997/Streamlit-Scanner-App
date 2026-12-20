@@ -104,7 +104,7 @@ flowchart TB
       IPOSCREEN["python -m backend.jobs.run_ipo_screener"]
     end
     subgraph Strategy["screeners/ (strategy)"]
-      SCR["11 screeners : BaseScanner subclasses"]
+      SCR["11 stock screeners + IPO screener : BaseScanner subclasses"]
     end
     subgraph Backend["backend/ (plumbing)"]
       REG["screener_registry"]; BASE["scanner_base"]; IND["indicators"]
@@ -142,7 +142,7 @@ flowchart TB
 | Universe management | [universe-management](components/universe-management.md) | Build/load universe CSVs, symbol→security_id |
 | Screener framework | [screener-framework](components/screener-framework.md) | `BaseScanner` ABC + plugin registry |
 | Indicators | [indicators](components/indicators.md) | TA-Lib/pandas_ta + fallbacks, levels, weekly |
-| Screener catalog | [screener-catalog](components/screener-catalog.md) | The 11 strategies |
+| Screener catalog | [screener-catalog](components/screener-catalog.md) | The 11 stock strategies and the event-driven IPO screener |
 | Scan service & provenance | [scan-service-and-provenance](components/scan-service-and-provenance.md) | `run_scan` lifecycle + strict result/provenance contract + AI evaluation receipts |
 | Ranking scorer | [scoring](components/scoring.md) | RANK-002 additive `final_score` scorer, score receipts, cache-only liquidity/risk, UI component breakdown |
 | IPO Screener (IPO-001…010) | [ipo-screener](components/ipo-screener.md) ([extraction AI](components/ipo-extraction-ai.md), [hardening ADR](ipo-010-security-integrity-hardening.md)) | Official-SEBI inventory, secure DRHP/RHP cache, manual and citation-bound review evidence, deterministic ratios/factors/flags, advisory enrichment, idempotent orchestration, dashboard, and immutable binary verdict history |
