@@ -301,6 +301,26 @@ and result field as `GMP`/`grey market premium` and be at most 40 characters
 away. Results are deduplicated and sorted by semantic hash before aggregation,
 so duplicates and provider ordering cannot change influence.
 
+### After deploying a new IPO scorer version (IPO-013)
+
+The dashboard's Recommended / Not Recommended sections, and the screener's
+`rating` column, show only *verified current* evaluations (see
+[IPO-013](architecture/ipo-013-current-evaluation-state.md)). A deploy that bumps
+`SCREENER_MODEL_VERSION` (IPO-013 itself moved it to `ipo-013-v3`) leaves every
+stored verdict "Historical" until it is re-scored, so those sections are empty
+right after the deploy. Re-score once, straight after deploying; it makes no
+filing, download or web calls:
+
+```bash
+python -m backend.jobs.run_ipo_screener --skip-scan --skip-download --skip-enrich
+```
+
+(or use **Re-score all issues** on the IPO dashboard). If a rescore instead
+fails with `IpoReceiptDerivationChangedError`, the scoring code changed its
+output without a version bump: bump `SCREENER_MODEL_VERSION` in
+`backend/ipo/scoring/service.py`, regenerate the receipt golden with
+`UPDATE_GOLDEN=1 python -m pytest tests/test_ipo_scoring_service.py`, and redeploy.
+
 The shared provider client streams at most 1 MiB before JSON decoding and caps
 each string field at 2,000 characters. Missing, malformed, or understated
 `Content-Length` does not bypass the streamed limit. Cleanup is always attempted

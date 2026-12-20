@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import time
 from dataclasses import dataclass
+from typing import Final
 
-from backend.ipo.models import IpoEvaluationRecord
+from backend.ipo.models import IpoEvaluationRecord, IpoValidationError
 from backend.ipo.scoring.factor_derivation import IpoFactorInputs
+
+# Pause before attempt N (index N, zero-based). The first attempt never waits.
+RETRY_BACKOFF_SECONDS: Final = (0.0, 0.02, 0.05)
+# Module-level indirection so tests can record pauses instead of sleeping.
+_sleep = time.sleep
 
 
 class IpoScoringConflictError(RuntimeError):
@@ -19,6 +26,36 @@ class IpoScoringConflictError(RuntimeError):
 
     code = "ipo_scoring_conflict"
     retryable = True
+
+
+class IpoReceiptDerivationChangedError(IpoValidationError):
+    """A stored receipt no longer matches what today's code derives from it.
+
+    Beginner note:
+        The unique index on (issue, model version, fingerprint) means the
+        correct receipt can never be inserted beside the old one. This is
+        therefore not retryable: the scoring code changed its output without a
+        ``SCREENER_MODEL_VERSION`` bump, and only a version bump resolves it.
+    """
+
+    code = "ipo_receipt_derivation_changed"
+    retryable = False
+
+
+def pause_before_retry(attempt: int) -> None:
+    """Back off before a bounded retry so one write burst cannot exhaust it.
+
+    Args:
+        attempt: Zero-based attempt about to start; attempt 0 never waits.
+
+    Beginner note:
+        Retrying immediately lets a writer committing several rows in quick
+        succession consume all three attempts within milliseconds. A short,
+        growing pause gives that writer time to finish.
+    """
+    delay = RETRY_BACKOFF_SECONDS[attempt]
+    if delay:
+        _sleep(delay)
 
 
 @dataclass(frozen=True)

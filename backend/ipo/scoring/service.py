@@ -46,7 +46,13 @@ from backend.ipo.scoring.factor_derivation import (
     IpoFactorInputs,
     derive_score_input,
 )
-from backend.ipo.scoring.state import IpoCurrentEvaluation, IpoScoringConflictError, normalize_scoring_time
+from backend.ipo.scoring.state import (
+    IpoCurrentEvaluation,
+    IpoScoringConflictError,
+    IpoScoringSnapshot,
+    normalize_scoring_time,
+    pause_before_retry,
+)
 from backend.observability import EVENT_IPO_ISSUE_SCORED, log_event
 from backend.storage import session_scope
 
@@ -296,9 +302,11 @@ def rescore_issue(
     Raises:
         IpoNotFoundError: If the issue disappears before successful publication.
         IpoScoringConflictError: If the three total attempts cannot verify evidence.
-        IpoValidationError: If a historical pair claims the current fingerprint
-            but its scoring or recommendation payload differs from the derived
-            candidate. No current selection or immutable history is changed.
+        IpoReceiptDerivationChangedError: If a historical pair claims the current
+            fingerprint but its scoring or recommendation payload differs from the
+            derived candidate (a subclass of ``IpoValidationError`` whose remedy is a
+            ``SCREENER_MODEL_VERSION`` bump). No selection or history is changed.
+        IpoValidationError: If the issue has no scoring state row; never retried.
         ValueError: If the injected business clock is naive.
 
     Beginner note:
@@ -312,7 +320,8 @@ def rescore_issue(
         dashboard's re-score button can safely call this inside a page action.
     """
     frozen = normalize_scoring_time(as_of) if as_of is not None else None
-    for _attempt in range(3):
+    for attempt in range(3):
+        pause_before_retry(attempt)
         try:
             when = frozen if frozen is not None else _utc_now()
             snapshot = load_ipo_scoring_snapshot(issue_id, as_of=when, session_factory=session_factory)
@@ -391,25 +400,45 @@ def get_current_evaluation(
         Time and model changes can make a selected score stale without DB writes.
     """
     when = normalize_scoring_time(as_of) if as_of is not None else _utc_now()
-    for _attempt in range(3):
+    for attempt in range(3):
+        pause_before_retry(attempt)
         try:
             snapshot = load_ipo_scoring_snapshot(issue_id, as_of=when, session_factory=session_factory)
         except IpoScoringConflictError:
             continue
-        evaluation, state = snapshot.evaluation, snapshot.state
-        reason = "current"
-        if (
-            evaluation is None or state.current_score_id is None
-            or state.last_verified_at is None or state.evaluated_revision is None
-        ):
-            reason = "unverified"
-        elif snapshot.inputs.profile is None:
-            reason = "insufficient_inputs"
-        elif state.evaluated_revision != state.input_revision:
-            reason = "inputs_changed"
-        elif evaluation.model_version != SCREENER_MODEL_VERSION:
-            reason = "model_changed"
-        elif evaluation.inputs_fingerprint != compute_inputs_fingerprint(snapshot.inputs):
-            reason = "evidence_or_time_changed"
-        return IpoCurrentEvaluation(snapshot, reason == "current", reason)
+        return classify_current_evaluation(snapshot)
     raise IpoScoringConflictError("IPO inputs changed during all three current-read attempts.")
+
+
+def classify_current_evaluation(snapshot: IpoScoringSnapshot) -> IpoCurrentEvaluation:
+    """Decide whether one revision-consistent snapshot certifies its selected score.
+
+    Args:
+        snapshot: Detached evidence, scalar state and selected pair, with
+            ``snapshot.inputs.as_of`` set to the instant being judged.
+
+    Returns:
+        The snapshot plus an explicit freshness flag and reason code.
+
+    Beginner note:
+        This is pure: no reads, writes or clock calls. The dashboard can
+        therefore reuse a cached snapshot (re-stamped with the render clock)
+        and still get exactly the decision a fresh read would produce,
+        including time-only GMP expiry.
+    """
+    evaluation, state = snapshot.evaluation, snapshot.state
+    reason = "current"
+    if (
+        evaluation is None or state.current_score_id is None
+        or state.last_verified_at is None or state.evaluated_revision is None
+    ):
+        reason = "unverified"
+    elif snapshot.inputs.profile is None:
+        reason = "insufficient_inputs"
+    elif state.evaluated_revision != state.input_revision:
+        reason = "inputs_changed"
+    elif evaluation.model_version != SCREENER_MODEL_VERSION:
+        reason = "model_changed"
+    elif evaluation.inputs_fingerprint != compute_inputs_fingerprint(snapshot.inputs):
+        reason = "evidence_or_time_changed"
+    return IpoCurrentEvaluation(snapshot, reason == "current", reason)

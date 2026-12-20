@@ -42,10 +42,14 @@ and weak" are deliberately different messages.
   (hiding is UX; the app dispatch capability check is the boundary). It runs
   the same `rescore_issue` service the job uses — repository work only —
   counts outcomes without letting one failure abort the rest, records an
-  audit event, and rebuilds the snapshot. There is no actionable snapshot cache:
+  audit event, and rebuilds the snapshot. There is no TTL snapshot cache:
   each rerun checks input revision, model and time-derived semantics at one UTC
-  instant. Calculation and verification time are displayed separately from
-  overall display activity.
+  instant. Detached evidence is reused across reruns only while an issue's
+  committed state tuple (revision, current score, evaluated revision,
+  verification time) is unchanged, and freshness is still recomputed at the
+  render clock. An issue that races a writer or was just deleted is isolated
+  (listed as unverified, or dropped) rather than failing the page. Calculation
+  and verification time are displayed separately from overall display activity.
 
 ## Testing
 
