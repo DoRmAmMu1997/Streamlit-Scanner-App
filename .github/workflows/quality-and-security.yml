@@ -71,10 +71,10 @@ jobs:
           # without borrowing configured application data or an in-memory DB.
           DATABASE_URL: sqlite:///${{ runner.temp }}/scanner-default.db
         run: |
-          # The floor sits ~two points under the measured 89% (QUAL-005) so
-          # routine PRs don't fight the gate, while a large untested addition
+          # QUAL-010 raised the floor to 90%, just under the measured ~90.9%, so
+          # routine PRs don't fight the gate, while a sizeable untested addition
           # still fails.
-          python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=89
+          python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=90
 
       - name: Compile importable Python files
         run: python -m compileall -q app.py backend screeners ui tests

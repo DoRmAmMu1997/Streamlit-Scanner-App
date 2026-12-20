@@ -173,7 +173,7 @@ python -m pytest -q                                                      # alway
 
 ```bash
 python -m pre_commit validate-config .pre-commit-config.yaml
-python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=89
+python -m pytest -q --cov=app --cov=backend --cov=screeners --cov=ui --cov-fail-under=90
 python -m compileall -q app.py backend screeners ui tests
 python -m ruff check app.py backend screeners ui Dependencies tests
 python -m mypy
