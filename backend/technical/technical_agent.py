@@ -70,7 +70,6 @@ from backend.scanning.result_contract import (
     EvidenceReference,
     ai_provenance_from_mapping,
     normalize_secret_safe_json,
-    validate_sha256_digest,
 )
 from backend.technical.knowledge import FINAL_OUTPUT_INSTRUCTION, build_system_prompt
 from backend.technical.tools import (
@@ -919,8 +918,3 @@ def _provenance_json(provenance: AIProvenance) -> dict[str, Any]:
 def _provenance_from_json(value: Any) -> AIProvenance:
     """Compatibility wrapper around the shared cached-provenance contract."""
     return ai_provenance_from_mapping(value)
-
-
-def _validated_sha256(value: Any) -> str:
-    """Compatibility wrapper retained for callers of the old private helper."""
-    return validate_sha256_digest(value, field_name="Cached receipt hash")

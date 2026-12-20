@@ -66,7 +66,6 @@ from backend.scanning.result_contract import (
     ai_provenance_from_mapping,
     normalize_secret_safe_json,
     sanitize_evidence_url,
-    validate_sha256_digest,
 )
 from backend.security import (
     BLOCKED_EVIDENCE_RESPONSE,
@@ -381,6 +380,31 @@ def _research_payload_has_prompt_injection(payload: dict[str, Any]) -> bool:
     return contains_injection(external_evidence)
 
 
+def _is_blank_link(link: Any) -> bool:
+    """Return whether a search result carries no link at all.
+
+    Beginner note:
+        ``None`` and empty/whitespace strings mean "no web citation", which is
+        legitimate evidence. Anything else is a *supplied* link and must
+        sanitize to a safe URL.
+    """
+    return link is None or (isinstance(link, str) and not link.strip())
+
+
+def _search_result_is_citable(result: dict[str, Any]) -> bool:
+    """Keep results without a link or with a safe link; drop unsafe links.
+
+    Beginner note:
+        Search results are third-party content. Rejecting the whole evaluation
+        after the model had read a result with an unsafe link (an IP literal,
+        a non-HTTP scheme, an unparsable URL) let any site block a company's
+        verdict. Dropping such a result before the model sees it keeps the
+        receipt honest without one result vetoing the rest.
+    """
+    link = result.get("link")
+    return _is_blank_link(link) or sanitize_evidence_url(link) is not None
+
+
 def _research_evidence_references(
     symbol: str, payload: dict[str, Any]
 ) -> list[EvidenceReference]:
@@ -397,9 +421,12 @@ def _research_evidence_references(
         _ResearchEvidenceError: If a supplied search link cannot be sanitized.
 
     Beginner note:
-        Missing search links may represent evidence without a web citation.
-        A supplied unsafe link must instead fail the evaluation: converting it
-        to None would falsely mark external evidence as intentionally local.
+        Missing or blank search links (``SerpApiClient`` stores a missing link
+        as ``""``) represent evidence without a web citation. A supplied unsafe
+        link must instead fail the evaluation: converting it to None would
+        falsely mark external evidence as intentionally local. The research tool
+        already drops unsafe-link results before the model sees them, so this
+        raise is defense in depth for payloads that bypass the tool.
     """
     references = [
         EvidenceReference(
@@ -414,6 +441,8 @@ def _research_evidence_references(
         if not isinstance(item, dict):
             continue
         supplied_link = item.get("link")
+        if _is_blank_link(supplied_link):
+            supplied_link = None
         sanitized_url = sanitize_evidence_url(supplied_link)
         if supplied_link is not None and sanitized_url is None:
             # Sanitization failure is different from an intentionally absent URL.
@@ -445,11 +474,6 @@ def _provenance_json(provenance: AIProvenance) -> dict[str, Any]:
 def _provenance_from_json(value: Any) -> AIProvenance:
     """Compatibility wrapper around the shared cached-provenance contract."""
     return ai_provenance_from_mapping(value)
-
-
-def _validated_sha256(value: Any) -> str:
-    """Compatibility wrapper retained for callers of the old private helper."""
-    return validate_sha256_digest(value, field_name="Cached receipt hash")
 
 
 class _ResearchEvidenceError(Exception):
@@ -595,8 +619,13 @@ class SixtySevenAgent:
         try:
             for query in self._research_queries(requested, screener_data):
                 search_results.extend(
-                    result.to_dict()
-                    for result in self._search_client.search(query, max_results=result_count)
+                    item
+                    for item in (
+                        result.to_dict()
+                        for result in self._search_client.search(query, max_results=result_count)
+                    )
+                    # Drop unsafe-link results before the model can read them.
+                    if _search_result_is_citable(item)
                 )
         except (SerpApiSetupError, SerpApiSearchError) as exc:
             return _research_response(

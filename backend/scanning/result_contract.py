@@ -144,9 +144,12 @@ class AIProvenance:
         """Enforce receipt hashes even when callers bypass cache parsers.
 
         Beginner note:
-            Cache readers are not the only way to create this model. Keeping
-            the invariant on the model prevents a direct constructor call from
-            creating a receipt that persistence would later treat as trusted.
+            Cache readers are not the only way to create this model, so the
+            hash rules (full SHA-256 prompt and context digests) and the
+            evidence-reference type check live on the model itself. Only those
+            are enforced here: model/prompt identity, ``cache_hit`` and the
+            timestamp are validated by ``ai_provenance_from_mapping`` and by
+            repository persistence, not at direct construction.
         """
         object.__setattr__(
             self,

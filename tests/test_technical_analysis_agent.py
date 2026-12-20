@@ -330,6 +330,37 @@ def test_agent_rejects_tampered_cached_receipt_and_recomputes(tmp_path):
     assert result.provenance.cache_hit is False
 
 
+def test_agent_rejects_unsigned_tampered_cache_and_recomputes(tmp_path):
+    """An edited envelope that was NOT re-signed must fail HMAC verification.
+
+    Beginner note:
+        The schema tests in this module re-sign their edits to reach
+        provenance parsing. This keeps agent-level coverage that the signature
+        check itself runs, using an edit no receipt cross-check would catch.
+    """
+    cache = FundamentalsCache(cache_dir=tmp_path)
+    runner = _FakeRunner(_sample_verdict(confidence=8))
+    agent = TechnicalAnalysisAgent(model="test-model", cache=cache, runner=runner)
+    candles = _sample_candles()
+    levels = _sample_levels()
+
+    agent.evaluate("DEMO", candles, levels)
+    data_date = str(candles.iloc[-1]["timestamp"])[:10]
+    cache_key = agent._cache_model_key("DEMO", candles, levels)
+    envelope = cache.get_verdict("DEMO", cache_key, data_date)
+    envelope["verdict"]["key_levels"] = [42.0]
+    cache.set_verdict("DEMO", cache_key, data_date, envelope)
+    runner.verdict = _sample_verdict(confidence=4)
+    runner.calls = 0
+
+    result = agent.evaluate("DEMO", candles, levels)
+
+    assert runner.calls == 1
+    assert result.verdict is not None and result.verdict.confidence == 4
+    assert result.verdict.key_levels != [42.0]
+    assert result.provenance.cache_hit is False
+
+
 def test_agent_recomputes_signed_cache_when_reference_url_field_is_missing(tmp_path):
     """A missing field must not impersonate explicit None for local chart input.
 

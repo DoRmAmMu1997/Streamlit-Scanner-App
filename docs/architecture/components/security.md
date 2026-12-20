@@ -163,11 +163,18 @@ fetch. A component that later dereferences a URL must repeat its own destination
 DNS, redirect, content-type, and size checks. Cache consumers must first verify
 the envelope HMAC and then parse provenance with `ai_provenance_from_mapping`;
 either failure is a cache miss. Locally derived chart/context evidence must pass
-`None` explicitly rather than inventing a URL. The 67 Ka Funda research producer
-rejects a supplied search link that fails sanitization as malformed research,
-without publishing a verdict or cache; an absent link remains distinct from an
-unsafe external citation. Repository persistence repeats the same mapping
-validation so a caller cannot bypass the domain model.
+`None` explicitly rather than inventing a URL. The 67 Ka Funda research tool
+drops search results whose supplied link fails sanitization before the model
+reads them, so one third-party link cannot veto a verdict; a blank or missing
+link is kept as evidence without a citation. If an unsafe supplied link still
+reaches the receipt builder (a payload that bypassed the tool), it is rejected as
+malformed research without publishing a verdict or cache. Repository persistence
+repeats the same mapping validation so a caller cannot bypass the domain model.
+That check is deliberately strict: `save_ai_evaluations` runs in the scan's final
+transaction, so a non-canonical evidence reference fails persistence for the
+whole run rather than being silently rewritten. In-repo producers build
+references through `EvidenceReference`, which validates at construction, so this
+path is reachable only by a producer that bypasses the domain model.
 
 ### Prompt-injection quarantine — `backend/security/prompt_injection.py`
 | Symbol | Contract |
