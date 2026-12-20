@@ -185,6 +185,7 @@ def test_public_ipo_package_exports_the_domain_and_repository_contract() -> None
         "IpoFilingData",
         "IpoIngestionSummary",
         "IpoAmountUnit",
+        "IpoManualEditContext",
         "IpoManualExtractionData",
         "IpoManualExtractionRecord",
         "IpoManualPeriodData",
@@ -201,6 +202,7 @@ def test_public_ipo_package_exports_the_domain_and_repository_contract() -> None
         "IpoIssueRecord",
         "IpoIssueType",
         "IpoNotFoundError",
+        "IpoProposalConflictError",
         "IpoRecommendationResult",
         "IpoScoreInput",
         "IpoScoreResult",
@@ -232,6 +234,9 @@ def test_public_ipo_package_exports_the_domain_and_repository_contract() -> None
         "evaluate_issue",
         "fetch_sebi_filings",
         "get_document",
+        # Current selection adds freshness semantics without replacing the
+        # immutable history lookup that existing callers already import.
+        "get_current_evaluation",
         "get_evaluation",
         "get_financial",
         "get_issue",
@@ -252,6 +257,7 @@ def test_public_ipo_package_exports_the_domain_and_repository_contract() -> None
         "list_manual_extractions",
         "list_subscriptions",
         "load_ipo_factor_inputs_snapshot",
+        "load_manual_edit_context",
         "ingest_filings",
         "record_enrichment_signals",
         "reject_extraction_proposal",

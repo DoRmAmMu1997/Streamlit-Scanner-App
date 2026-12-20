@@ -16,7 +16,10 @@ dashboard established.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
+import logging
+import threading
+import weakref
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
@@ -24,21 +27,32 @@ from backend.ipo.models import (
     IpoEvaluationRecord,
     IpoExtractionProposalStatus,
     IpoStatus,
+    IpoValidationError,
     Recommendation,
     ScoreBreakdownItem,
 )
 from backend.ipo.repository import (
+    IpoNotFoundError,
     SessionFactory,
-    get_latest_evaluation,
-    get_latest_manual_profile,
     list_documents,
     list_enrichment_signals,
     list_extraction_proposals,
     list_issues,
+    list_scoring_states,
     list_subscriptions,
 )
 from backend.ipo.scoring.score_model import PDF_WEIGHTS
+from backend.ipo.scoring.service import classify_current_evaluation, get_current_evaluation
+from backend.ipo.scoring.state import (
+    IpoCurrentEvaluation,
+    IpoScoringConflictError,
+    IpoScoringSnapshot,
+    IpoScoringStateRecord,
+    normalize_scoring_time,
+)
 from backend.storage import session_scope
+
+logger = logging.getLogger(__name__)
 
 # Selection thresholds for the strengths/risks columns: a factor earning at
 # least 75% of its weight is a headline strength; one earning 35% or less is a
@@ -80,6 +94,8 @@ class IpoDashboardRow:
     documents_total: int
     breakdown: tuple[ScoreBreakdownItem, ...] = ()
     evaluation_stale: bool = False
+    calculated_at: dt.datetime | None = None
+    last_verified_at: dt.datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +110,70 @@ class IpoDashboardSnapshot:
 
     generated_at: dt.datetime
     rows: tuple[IpoDashboardRow, ...]
+    # Issues omitted because their evidence could not be verified during this
+    # render (a writer kept changing it, or its state is damaged). They are
+    # not shown with an uncertified verdict; the page asks the user to refresh.
+    unverified_issue_ids: tuple[int, ...] = ()
+
+
+# Detached evidence snapshots reused across renders, per session factory, so a
+# test database or a second engine can never be served another one's evidence.
+# A snapshot is reused only while its issue's full state tuple is unchanged:
+# every scoring-input writer advances input_revision, so an equal tuple proves
+# the committed evidence is the same. Freshness is still recomputed at each
+# render's own clock, so time-only GMP expiry is never cached.
+_SNAPSHOT_CACHE: weakref.WeakKeyDictionary[Any, dict[int, IpoScoringSnapshot]] = weakref.WeakKeyDictionary()
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+
+
+def _cached_snapshot(
+    session_factory: SessionFactory, issue_id: int, state: IpoScoringStateRecord | None
+) -> IpoScoringSnapshot | None:
+    """Return a cached snapshot only when its state matches the committed state."""
+    if state is None:
+        return None
+    with _SNAPSHOT_CACHE_LOCK:
+        try:
+            cached = _SNAPSHOT_CACHE.get(session_factory, {}).get(issue_id)
+        except TypeError:  # factory cannot be weakly referenced: never cache
+            return None
+    return cached if cached is not None and cached.state == state else None
+
+
+def _remember_snapshot(session_factory: SessionFactory, snapshot: object) -> None:
+    """Cache a verified-pointer snapshot; skip anything else.
+
+    Beginner note:
+        Only snapshots with a selected current score are cached. Without one,
+        the snapshot falls back to the newest *historical* row, and inserting
+        or deleting history does not change the state tuple, so caching it
+        could show a deleted or superseded receipt.
+    """
+    if not isinstance(snapshot, IpoScoringSnapshot) or snapshot.state.current_score_id is None:
+        return
+    with _SNAPSHOT_CACHE_LOCK:
+        try:
+            _SNAPSHOT_CACHE.setdefault(session_factory, {})[snapshot.inputs.issue.id] = snapshot
+        except TypeError:  # factory cannot be weakly referenced: never cache
+            return
+
+
+def _current_for_issue(
+    issue_id: int,
+    *,
+    now: dt.datetime,
+    state: IpoScoringStateRecord | None,
+    session_factory: SessionFactory,
+) -> IpoCurrentEvaluation:
+    """Classify one issue, reusing its detached evidence while state is unchanged."""
+    cached = _cached_snapshot(session_factory, issue_id, state)
+    if cached is not None:
+        # Re-stamp the business clock: ratios and debt evidence do not depend
+        # on it, but GMP freshness and the near-close window do.
+        return classify_current_evaluation(replace(cached, inputs=replace(cached.inputs, as_of=now)))
+    current = get_current_evaluation(issue_id, as_of=now, session_factory=session_factory)
+    _remember_snapshot(session_factory, current.snapshot)
+    return current
 
 
 def top_positive_and_risk_reasons(
@@ -133,23 +213,45 @@ def top_positive_and_risk_reasons(
 
 
 def _row_for_issue(
-    issue: Any, *, session_factory: SessionFactory
+    issue: Any,
+    *,
+    now: dt.datetime,
+    session_factory: SessionFactory,
+    state: IpoScoringStateRecord | None = None,
 ) -> IpoDashboardRow:
     """Denormalize one issue's stored state into a display-ready row.
 
+    Args:
+        issue: Issue identity from the inventory; scoring fields are reread together.
+        now: Shared aware UTC render instant for semantic time-eligibility checks.
+        session_factory: Caller-owned repository transaction factory.
+        state: This render's committed scoring state for the issue, used only to
+            decide whether a cached evidence snapshot is still current.
+
+    Returns:
+        Current or explicitly stale historical content with separate calculation,
+        verification and overall display-activity timestamps.
+
+    Raises:
+        IpoScoringConflictError: If all three current-read assembly attempts conflict.
+        IpoNotFoundError: If the issue disappears during current or display reads.
+        ValueError: If now has no timezone offset.
+
     Beginner note:
         ``last_updated`` considers every evidence source, while
-        ``evaluation_stale`` asks the narrower question: did any evidence
-        change after the displayed score was computed? Keeping both concepts
+        ``evaluation_stale`` asks the narrower question: does the revision, model and
+        semantic fingerprint still match at this render time? Keeping both concepts
         explicit prevents a fresh-looking timestamp from hiding an old verdict.
     """
+    current = _current_for_issue(issue.id, now=now, state=state, session_factory=session_factory)
+    issue = current.snapshot.inputs.issue
+    profile = current.snapshot.inputs.profile
     documents = [
         document
         for document in list_documents(issue.id, session_factory=session_factory)
         if document.document_type in {"drhp", "rhp"}
     ]
     downloaded = sum(1 for document in documents if document.content_sha256)
-    profile = get_latest_manual_profile(issue.id, session_factory=session_factory)
     proposals = list_extraction_proposals(
         issue_id=issue.id,
         session_factory=session_factory,
@@ -164,24 +266,8 @@ def _row_for_issue(
     enrichment = list_enrichment_signals(
         issue.id, session_factory=session_factory
     )
-    evaluation = get_latest_evaluation(issue.id, session_factory=session_factory)
-    source_documents = tuple(
-        dict.fromkeys(
-            (
-                *(
-                    document.document_url
-                    for document in documents
-                    if getattr(document, "document_url", None)
-                ),
-                *(
-                    (profile.source_document_url,)
-                    if profile is not None
-                    and getattr(profile, "source_document_url", None)
-                    else ()
-                ),
-            )
-        )
-    )
+    evaluation = current.evaluation
+    source_documents = current.snapshot.inputs.source_documents
     evidence_times = [
         value
         for value in (
@@ -219,16 +305,13 @@ def _row_for_issue(
         if value is not None
     ]
     latest_evidence_at = max(evidence_times, default=None)
-    evaluation_stale = bool(
-        evaluation is not None
-        and latest_evidence_at is not None
-        and latest_evidence_at > evaluation.scored_at
-    )
+    evaluation_stale = not current.fresh
     last_updated = max(
         (
             value
             for value in (
                 latest_evidence_at,
+                current.last_verified_at,
                 evaluation.scored_at if evaluation is not None else None,
             )
             if value is not None
@@ -288,6 +371,8 @@ def _row_for_issue(
         documents_total=len(documents),
         breakdown=result.breakdown,
         evaluation_stale=evaluation_stale,
+        calculated_at=evaluation.scored_at,
+        last_verified_at=current.last_verified_at,
     )
 
 
@@ -298,18 +383,45 @@ def build_dashboard_snapshot(
 ) -> IpoDashboardSnapshot:
     """Read every issue's stored state into one display-ready snapshot.
 
+    Args:
+        now: Optional aware render clock; defaults to the current UTC instant.
+        session_factory: Transaction factory used only for repository reads.
+
+    Returns:
+        Immutable rows classified at the same business-time instant, plus the
+        IDs of issues that could not be verified during this render.
+
+    Raises:
+        ValueError: If now has no timezone offset; supply an aware instant.
+
     Beginner note:
         The per-issue reads are simple repository calls rather than one big
         join because the IPO universe is dozens of issues, not thousands; the
-        page additionally caches the snapshot, so clarity wins over query
-        golf here.
+        page rebuilds actionable snapshots each render with one UTC clock.
+        A TTL alone cannot detect another session writing or GMP expiring, so
+        reuse is keyed on the committed state tuple instead (see
+        ``_SNAPSHOT_CACHE``). One issue's race is isolated: an issue deleted
+        after the inventory read drops out, and one whose evidence kept
+        changing (or whose state is damaged) is listed in
+        ``unverified_issue_ids`` instead of failing the whole page.
     """
-    when = now if now is not None else dt.datetime.now(dt.UTC)
-    rows = tuple(
-        _row_for_issue(issue, session_factory=session_factory)
-        for issue in list_issues(session_factory=session_factory)
-    )
-    return IpoDashboardSnapshot(generated_at=when, rows=rows)
+    when = normalize_scoring_time(now) if now is not None else dt.datetime.now(dt.UTC)
+    states = list_scoring_states(session_factory=session_factory)
+    rows: list[IpoDashboardRow] = []
+    unverified: list[int] = []
+    for issue in list_issues(session_factory=session_factory):
+        try:
+            rows.append(
+                _row_for_issue(issue, now=when, session_factory=session_factory, state=states.get(issue.id))
+            )
+        except IpoNotFoundError:
+            # Deleted after the inventory read: it is simply no longer listed.
+            continue
+        except (IpoScoringConflictError, IpoValidationError) as exc:
+            # Never show an uncertified verdict; record a safe identifier only.
+            logger.warning("IPO issue %s could not be verified for the dashboard (%s).", issue.id, type(exc).__name__)
+            unverified.append(issue.id)
+    return IpoDashboardSnapshot(generated_at=when, rows=tuple(rows), unverified_issue_ids=tuple(unverified))
 
 
 def section_available_filings(snapshot: IpoDashboardSnapshot) -> tuple[IpoDashboardRow, ...]:
@@ -361,13 +473,13 @@ def section_recommended(snapshot: IpoDashboardSnapshot) -> tuple[IpoDashboardRow
 
     Beginner note:
         Filtering uses the stored evaluation only. It never recalculates a
-        score, so stale evaluations stay visible and are also routed to the
-        review queue for an explicit re-score.
+        score. Stale evaluations remain visible in history/all-issues only,
+        and enter the review queue for an explicit re-score.
     """
     return tuple(
         row
         for row in snapshot.rows
-        if row.recommendation == Recommendation.RECOMMENDED.value
+        if not row.evaluation_stale and row.recommendation == Recommendation.RECOMMENDED.value
     )
 
 
@@ -382,7 +494,7 @@ def section_not_recommended(snapshot: IpoDashboardSnapshot) -> tuple[IpoDashboar
     return tuple(
         row
         for row in snapshot.rows
-        if row.recommendation == Recommendation.NOT_RECOMMENDED.value
+        if not row.evaluation_stale and row.recommendation == Recommendation.NOT_RECOMMENDED.value
     )
 
 

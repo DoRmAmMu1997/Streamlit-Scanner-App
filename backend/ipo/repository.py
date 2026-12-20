@@ -20,14 +20,22 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from backend.audit import record_audit_event
 from backend.config import get_settings
+from backend.ipo.approval import (
+    IpoAuthorityDecision,
+    IpoManualEditContext,
+    current_document_id,
+    has_conflicting_current_terms,
+    same_source,
+)
 from backend.ipo.documents.downloader import (
     IpoDocumentDownloadError,
     IpoDocumentDownloadErrorCode,
@@ -82,6 +90,14 @@ from backend.ipo.models import (
 )
 from backend.ipo.scoring.recommendation import build_recommendation
 from backend.ipo.scoring.score_model import score_ipo
+from backend.ipo.scoring.state import (
+    IpoReceiptDerivationChangedError,
+    IpoScoringConflictError,
+    IpoScoringSnapshot,
+    IpoScoringStateRecord,
+    normalize_scoring_time,
+    pause_before_retry,
+)
 from backend.observability import (
     EVENT_IPO_DOCUMENT_DOWNLOAD_COMPLETED,
     EVENT_IPO_DOCUMENT_DOWNLOAD_FAILED,
@@ -91,7 +107,7 @@ from backend.observability import (
 )
 from backend.scanning.result_contract import normalize_secret_safe_json
 from backend.security import redact_text
-from backend.storage import session_scope
+from backend.storage import SessionFactory, session_scope
 from backend.storage.ipo_repository import (
     delete_ipo_document_row,
     delete_ipo_evaluation_row,
@@ -102,12 +118,15 @@ from backend.storage.ipo_repository import (
     get_ipo_document_by_record_hash,
     get_ipo_document_by_url,
     get_ipo_evaluation_rows,
+    get_ipo_evaluation_rows_by_fingerprint,
     get_ipo_extraction_proposal,
     get_ipo_extraction_proposal_by_semantic_fingerprint,
     get_ipo_financial,
     get_ipo_issue,
     get_ipo_issue_by_sebi_key,
     get_ipo_manual_extraction,
+    get_ipo_manual_revision,
+    get_ipo_scoring_state_values,
     get_ipo_subscription,
     get_latest_ipo_evaluation_rows,
     get_latest_ipo_filing_date,
@@ -120,6 +139,7 @@ from backend.storage.ipo_repository import (
     insert_ipo_issue,
     insert_ipo_manual_extraction,
     insert_ipo_subscription,
+    ipo_evaluation_payload_matches,
     list_ipo_document_rows,
     list_ipo_enrichment_signal_rows,
     list_ipo_evaluation_rows,
@@ -127,9 +147,12 @@ from backend.storage.ipo_repository import (
     list_ipo_financial_rows,
     list_ipo_issue_rows,
     list_ipo_manual_extraction_rows,
+    list_ipo_scoring_state_values,
     list_ipo_subscription_rows,
     list_unclaimed_ipo_issues_by_company_name,
+    lock_ipo_scoring_state,
     mark_ipo_extraction_proposal_reviewed,
+    select_ipo_current_evaluation,
     try_insert_ipo_extraction_proposal,
     update_ipo_document_cache_if_source_matches,
     update_ipo_document_values,
@@ -139,7 +162,6 @@ from backend.storage.ipo_repository import (
     upsert_ipo_enrichment_signal,
 )
 
-SessionFactory = Any
 DocumentDownloader = Callable[..., IpoDocumentDownloadResult]
 AuditRecorder = Callable[..., bool]
 
@@ -750,23 +772,143 @@ def _manual_record(row: Any) -> IpoManualExtractionRecord:
     )
 
 
+def load_manual_edit_context(
+    issue_id: int, document_id: int, *, session_factory: SessionFactory = session_scope,
+) -> IpoManualEditContext:
+    """Capture a coherent source and manual baseline before slow editing/work.
+
+    Args:
+        issue_id: Owning IPO issue.
+        document_id: Selected registered source.
+        session_factory: Short caller-visible transaction boundary.
+
+    Returns:
+        Detached issue, document, latest profile and manual-only generation.
+
+    Raises:
+        IpoNotFoundError: If the issue or owned source is absent.
+        IpoValidationError: If required state is missing.
+        IpoProposalConflictError: If evidence kept changing across three attempts.
+
+    Beginner note:
+        This runs on every rerun of the admin pages, so it takes no write lock
+        (a lock here meant a database-wide write lock on SQLite per render).
+        Coherence comes from ordering instead: read the manual generation and
+        scoring revision FIRST, then every component, then both scalars again.
+        A revision committed in between changes the scalars, so the attempt is
+        discarded; reading the generation first is what makes "old generation
+        paired with a newer profile" impossible. Saves and approvals still lock
+        and recheck the generation and source before writing anything.
+    """
+    for attempt in range(3):
+        pause_before_retry(attempt)
+        with session_factory() as session:
+            before = (get_ipo_manual_revision(session, issue_id), get_ipo_scoring_state_values(session, issue_id))
+            issue = get_ipo_issue(session, issue_id)
+            if issue is None:
+                raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
+            if before[0] is None or before[1] is None:
+                raise IpoValidationError("IPO issue is missing its required manual baseline state.")
+            document = get_ipo_document(session, issue_id, document_id)
+            if document is None:
+                raise IpoNotFoundError(f"Document {document_id} was not found for IPO issue {issue_id}.")
+            profile = get_latest_ipo_manual_extraction(session, issue_id)
+            context = IpoManualEditContext(
+                issue=_issue_record(issue), document=_document_record(document), manual_revision=before[0],
+                latest_profile=_manual_record(profile) if profile is not None else None,
+            )
+            after = (get_ipo_manual_revision(session, issue_id), get_ipo_scoring_state_values(session, issue_id))
+        if after == before:
+            return context
+    raise IpoProposalConflictError(
+        "edit_context_changed", "The evidence changed repeatedly while loading. Reload the page and try again."
+    )
+
+
+def _check_manual_baseline(expected: int | None, current: int | None) -> None:
+    """Fail closed on unknown or superseded manual authority.
+
+    Args:
+        expected: Original host-captured generation; None means never captured.
+        current: Fresh storage scalar read under the issue state lock.
+
+    Returns:
+        None if both generations are known and identical.
+
+    Raises:
+        IpoProposalConflictError: For an unknown baseline, missing state
+            (``missing_manual_state``) or a changed generation.
+
+    Beginner note:
+        NULL means extraction never captured an authority baseline; zero is a
+        trusted observation of empty history. Neither human review nor HIGH
+        confidence grants permission to overwrite a later correction. Missing
+        state gets its own code: "newer evidence exists" would send the admin
+        to reload for a revision that does not exist.
+    """
+    if expected is None:
+        raise IpoProposalConflictError(
+            "unknown_manual_baseline",
+            "This proposal has no trusted manual baseline. Reject it and re-run extraction, "
+            "or re-enter the evidence manually.",
+        )
+    if current is None:
+        raise IpoProposalConflictError(
+            "missing_manual_state",
+            "This IPO issue is missing its manual-revision state, so evidence cannot be saved safely. "
+            "Ask an administrator to check the issue's scoring state.",
+        )
+    if expected != current:
+        raise IpoProposalConflictError(
+            "manual_revision_changed",
+            "Newer manual evidence exists. Reload and review before entering a fresh revision.",
+        )
+
+
 def submit_manual_extraction(
     issue_id: int,
     data: IpoManualExtractionData,
     *,
     entered_by_email: str,
     data_dir: Path | None = None,
+    expected_context: IpoManualEditContext | None = None,
+    verify_copied_citations: bool = False,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     audit_recorder: AuditRecorder = record_audit_event,
     session_factory: SessionFactory = session_scope,
 ) -> IpoManualExtractionRecord:
-    """Verify cached source bytes, then atomically append one complete revision.
+    """Verify a source-bound draft, then atomically append a complete revision.
+
+    Args:
+        issue_id: Issue that owns the selected prospectus.
+        data: Validated reported values, units, periods, peers and source pages.
+        entered_by_email: Authenticated caller identity, never a payload author.
+        data_dir: Verified cache root override, primarily for disposable tests.
+        expected_context: Retained context from when editing began. Browser forms
+            must supply it. Omitted programmatic contexts are captured at entry
+            and protect only this call's file-verification window, not prior edits.
+        verify_copied_citations: Require deterministic matching against the selected
+            PDF for every fact copied from previous evidence; no AI is called.
+        now: Aware timestamp supplier for the immutable receipt.
+        audit_recorder: Best-effort audit sink invoked after commit.
+        session_factory: Caller-visible transaction scopes.
+
+    Returns:
+        Complete detached immutable revision with its periods and peers.
+
+    Raises:
+        IpoNotFoundError: If the issue or selected source is absent.
+        IpoProposalConflictError: If newer manual evidence supersedes the draft.
+        IpoValidationError: For invalid actor/time, changed source, bad cache or
+            copied citations that do not match the selected PDF.
 
     Beginner note:
-    The first transaction reads and detaches source metadata. Hashing the PDF
-    happens after that transaction closes, so a large file never holds a DB
-    connection or lock. The second short transaction compares the source facts
-    again before inserting all rows, closing the time-of-check/time-of-use gap.
+        Capture and final checks use short state-first transactions. Hashing and
+        bounded PDF parsing run outside those scopes. The final baseline/source
+        check and all child inserts share a lock and transaction, so a concurrent
+        correction cannot slip between validation and commit. The revision token
+        advances even for a backdated receipt; chronological display order stays
+        unchanged. A failed write restores both manual and scoring generations.
     """
     actor = _manual_email(entered_by_email)
     submitted_at = now()
@@ -774,15 +916,18 @@ def submit_manual_extraction(
         raise IpoValidationError("The manual-extraction clock must return a timezone-aware datetime.")
     submitted_at = submitted_at.astimezone(dt.UTC)
 
-    with session_factory() as session:
-        if get_ipo_issue(session, issue_id) is None:
-            raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
-        row = get_ipo_document(session, issue_id, data.source_document_id)
-        if row is None:
-            raise IpoValidationError(
-                f"Source document {data.source_document_id} does not belong to IPO issue {issue_id}."
-            )
-        document = _document_record(row)
+    # Legacy programmatic callers capture only their own verification window.
+    # Browser forms MUST pass their retained context from when editing began.
+    context = expected_context or load_manual_edit_context(
+        issue_id, data.source_document_id, session_factory=session_factory,
+    )
+    if context.issue.id != issue_id or context.document.id != data.source_document_id:
+        raise IpoValidationError("The manual draft does not belong to this issue and source.")
+    observed = load_manual_edit_context(issue_id, data.source_document_id, session_factory=session_factory)
+    if not same_source(context.document, observed.document):
+        raise IpoValidationError("The selected IPO source document changed before submission.")
+    _check_manual_baseline(context.manual_revision, observed.manual_revision)
+    document = context.document
 
     if document.document_type not in {"drhp", "rhp"}:
         raise IpoValidationError("Manual extraction accepts only a cached DRHP or RHP document.")
@@ -792,12 +937,21 @@ def submit_manual_extraction(
     except IpoDocumentDownloadError as exc:
         raise IpoValidationError("Manual extraction requires a verified cached PDF.") from exc
 
+    if verify_copied_citations:
+        from backend.ipo.agents.financial_extractor import verify_manual_copy_citations
+
+        verify_manual_copy_citations(data, cache_root=cache_root, file_path=verified.file_path)
+
     with session_factory() as session:
+        if not lock_ipo_scoring_state(session, issue_id):
+            raise IpoValidationError("IPO issue is missing its required manual baseline state.")
+        _check_manual_baseline(context.manual_revision, get_ipo_manual_revision(session, issue_id))
         current = get_ipo_document(session, issue_id, data.source_document_id)
         if current is None:
             raise IpoValidationError("The selected IPO source document changed before submission.")
         if (
-            current.document_type != document.document_type
+            not same_source(document, _document_record(current))
+            or current.document_type != document.document_type
             or current.document_url != document.document_url
             or current.content_sha256 != verified.content_sha256
             or current.file_path != verified.file_path
@@ -914,29 +1068,48 @@ def get_latest_ipo_ratios(
     )
 
 
-def load_ipo_factor_inputs_snapshot(
+def load_ipo_scoring_snapshot(
     issue_id: int,
     *,
     as_of: dt.datetime,
     session_factory: SessionFactory = session_scope,
-) -> IpoFactorInputs:
-    """Load every scoring input in one caller-owned read transaction.
+) -> IpoScoringSnapshot:
+    """Detach one revision-consistent evidence and current-selection bundle.
+
+    Args:
+        issue_id: Issue whose evidence and selected history are required.
+        as_of: Aware business clock, normalized to UTC before time-derived rules.
+        session_factory: Fresh caller-owned read transaction for this attempt.
+
+    Returns:
+        Detached inputs, scalar state and a complete issue-owned historical pair.
+
+    Raises:
+        IpoNotFoundError: If the issue does not exist.
+        IpoScoringConflictError: If committed writes changed the bundle.
+        IpoValidationError: If the issue has no scoring state row (not retryable).
+        ValueError: If the injected clock is naive.
 
     Beginner note:
-        A scheduled job must not combine a profile from one instant with a
-        subscription or enrichment row committed a moment later. Detaching the
-        complete bundle inside one transaction makes the fingerprint and score
-        consume the same immutable snapshot.
+        One READ COMMITTED transaction alone is not a consistent snapshot.
+        Compare scalar state SQL reads around all input and eager-child reads;
+        ORM identity-map values cannot provide the second read. This function
+        does exactly one attempt so the service owns one three-attempt budget.
     """
     from backend.ipo.scoring.factor_derivation import (
         IpoFactorInputs,
         derive_debt_reduction_purpose_evidence,
     )
 
+    as_of = normalize_scoring_time(as_of)
     with session_factory() as session:
+        before = get_ipo_scoring_state_values(session, issue_id)
         issue_row = get_ipo_issue(session, issue_id)
         if issue_row is None:
             raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
+        if before is None:
+            # A permanent integrity gap, not a race: a retry can never succeed.
+            raise IpoValidationError("IPO scoring state is missing.")
         profile_row = get_latest_ipo_manual_extraction(session, issue_id)
         subscription_row = get_latest_ipo_subscription(session, issue_id)
         enrichment_rows = list_ipo_enrichment_signal_rows(session, issue_id)
@@ -958,6 +1131,14 @@ def load_ipo_factor_inputs_snapshot(
                 if row.document_type in {"drhp", "rhp"}
             )
         )
+        selected = (
+            get_ipo_evaluation_rows(session, issue_id, before[1])
+            if before[1] is not None else get_latest_ipo_evaluation_rows(session, issue_id)
+        )
+        evaluation = _evaluation_record(*selected) if selected is not None else None
+        after = get_ipo_scoring_state_values(session, issue_id)
+        if before != after:
+            raise IpoScoringConflictError("IPO inputs changed during snapshot assembly.")
     ratios = (
         calculate_ipo_ratios(
             profile,
@@ -967,7 +1148,7 @@ def load_ipo_factor_inputs_snapshot(
         if profile is not None
         else None
     )
-    return IpoFactorInputs(
+    inputs = IpoFactorInputs(
         issue=issue,
         profile=profile,
         ratios=ratios,
@@ -977,6 +1158,61 @@ def load_ipo_factor_inputs_snapshot(
         debt_reduction_purpose=derive_debt_reduction_purpose_evidence(profile),
         source_documents=source_documents,
     )
+
+    return IpoScoringSnapshot(inputs, IpoScoringStateRecord(*before), evaluation)
+
+
+def load_ipo_factor_inputs_snapshot(
+    issue_id: int, *, as_of: dt.datetime, session_factory: SessionFactory = session_scope
+) -> IpoFactorInputs:
+    """Keep the historical input-only API with revision-validated assembly.
+
+    Args:
+        issue_id: Issue whose complete scoring inputs should be detached.
+        as_of: Aware business clock, normalized to UTC for eligibility rules.
+        session_factory: Caller-owned read transaction factory for this attempt.
+
+    Returns:
+        Detached input bundle whose scalar revision was unchanged around all
+        component and eager-child reads; selection metadata is not returned.
+
+    Raises:
+        IpoNotFoundError: If the issue does not exist or disappears during assembly.
+        IpoScoringConflictError: If the state changes during this single attempt;
+            callers may reload later without assuming success.
+        IpoValidationError: If the issue has no scoring state row (not retryable).
+        ValueError: If as_of has no timezone offset.
+
+    Beginner note:
+        Conflicts propagate to the caller; this compatibility wrapper introduces
+        no nested retry budget and never writes verification state. Unlike the
+        current-evaluation reader's three-attempt policy, this loader makes one
+        attempt so orchestration can share its budget with publication conflicts.
+    """
+    return load_ipo_scoring_snapshot(issue_id, as_of=as_of, session_factory=session_factory).inputs
+
+
+def list_scoring_states(
+    *, session_factory: SessionFactory = session_scope
+) -> dict[int, IpoScoringStateRecord]:
+    """Return every issue's detached scoring state from one cheap read.
+
+    Args:
+        session_factory: Caller-owned read transaction factory.
+
+    Returns:
+        Mapping of issue ID to its scalar revision/selection/verification state.
+
+    Beginner note:
+        This is the dashboard's cache key. It deliberately reads no evidence:
+        comparing these small tuples tells the caller which issues' detached
+        evidence snapshots are still current without reassembling them.
+    """
+    with session_factory() as session:
+        return {
+            issue_id: IpoScoringStateRecord(*values)
+            for issue_id, values in list_ipo_scoring_state_values(session).items()
+        }
 
 
 _STATUS_ORDER = {
@@ -1945,6 +2181,7 @@ def _extraction_proposal_record(row: Any) -> IpoExtractionProposalRecord:
         manual_extraction_id=row.manual_extraction_id,
         evidence_schema_version=row.evidence_schema_version,
         semantic_fingerprint=row.semantic_fingerprint,
+        baseline_manual_revision=row.baseline_manual_revision,
     )
 
 
@@ -1959,17 +2196,48 @@ def submit_extraction_proposal(
     agent_model: str,
     source_content_sha256: str,
     page_count: int,
+    baseline_context: IpoManualEditContext | None = None,
     data_dir: Path | None = None,
     session_factory: SessionFactory = session_scope,
 ) -> IpoExtractionProposalRecord:
-    """Queue one AI-proposed extraction for human review.
+    """Queue one citation-bound draft with its original host authority baseline.
+
+    Args:
+        issue_id: Parent issue owning the selected source.
+        document_id: Registered DRHP/RHP source identifier.
+        payload: Model-proposed values plus independently verified source receipts.
+        confidence: Host-derived factual matching confidence, not source authority.
+        needs_review_reasons: Unresolved verifier notes for human review.
+        model_version: Extraction contract version.
+        agent_model: Model identity retained in the immutable proposal receipt.
+        source_content_sha256: Digest of the exact PDF used during extraction.
+        page_count: Positive count of parsed source pages.
+        baseline_context: Context captured before parsing and agent retries. None
+            stays explicitly unknown; submission never infers current authority.
+        data_dir: Verified document-cache root override.
+        session_factory: Caller-visible short transaction scopes.
+
+    Returns:
+        A detached pending proposal retaining the original manual generation,
+        even if a human correction committed while extraction was in progress.
+
+    Raises:
+        IpoNotFoundError: If the owning issue no longer exists.
+        IpoProposalConflictError: For a pending or semantic duplicate proposal.
+        IpoValidationError: For invalid shape, citations, source binding or bytes.
 
     Beginner note:
-        The payload is validated for *shape* here (it must reconstruct into
-        the strict manual contract) before anything is stored, so the review
-        queue can never hold a proposal that would be impossible to approve.
-        One pending proposal per document keeps the queue free of duplicates.
+        Shape and PDF receipts are verified before persistence. Baseline freshness
+        never creates new semantic content: an identical old proposal is not
+        rewritten or silently granted a newer baseline. Preserving the original
+        generation retains drafted work while final approval rejects stale work.
+        One pending proposal per source is still enforced by the partial index.
     """
+    if baseline_context is not None and (
+        baseline_context.issue.id != issue_id or baseline_context.document.id != document_id
+        or baseline_context.document.content_sha256 != source_content_sha256
+    ):
+        raise IpoValidationError("The proposal baseline is bound to a different issue or source.")
     _proposal_payload_to_manual_data(payload, document_id)
     evidence_schema_version = _validate_cited_fact_binding(
         payload,
@@ -1991,6 +2259,8 @@ def submit_extraction_proposal(
                 f"Source document {document_id} does not belong to IPO issue {issue_id}."
             )
         document = _document_record(document_row)
+        if baseline_context is not None and not same_source(baseline_context.document, document):
+            raise IpoValidationError("The extraction source changed after baseline capture.")
         if document.content_sha256 != source_content_sha256:
             raise IpoValidationError(
                 "Proposal source SHA does not match the current document."
@@ -2031,6 +2301,7 @@ def submit_extraction_proposal(
 
     values = {
         "status": IpoExtractionProposalStatus.PENDING.value,
+        "baseline_manual_revision": baseline_context.manual_revision if baseline_context is not None else None,
         "document_url_snapshot": document.document_url,
         "payload_json": normalize_secret_safe_json(dict(payload)),
         "evidence_schema_version": evidence_schema_version,
@@ -2045,9 +2316,12 @@ def submit_extraction_proposal(
         "page_count": int(page_count),
     }
     with session_factory() as session:
+        if not lock_ipo_scoring_state(session, issue_id):
+            raise IpoValidationError("IPO issue is missing its required manual baseline state.")
         current = get_ipo_document(session, issue_id, document_id)
         if (
             current is None
+            or not same_source(document, _document_record(current))
             or current.document_url != document.document_url
             or current.document_type != document.document_type
             or current.content_sha256 != verified.content_sha256
@@ -2112,11 +2386,43 @@ def approve_extraction_proposal(
     *,
     reviewed_by_email: str,
     data_dir: Path | None = None,
+    require_current_candidate: bool = False,
+    acknowledged_authority: Collection[str] = (),
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     audit_recorder: AuditRecorder = record_audit_event,
     session_factory: SessionFactory = session_scope,
 ) -> IpoManualExtractionRecord:
     """Convert one pending proposal into an immutable manual-extraction revision.
+
+    Args:
+        proposal_id: Pending host-verified proposal selected for review.
+        reviewed_by_email: Trusted caller's reviewer identity, recorded as the
+            evidence author. Authentication and action authorization belong to
+            the calling application, not to model-controlled proposal text.
+        data_dir: Verified document-cache root; defaults to runtime settings.
+        require_current_candidate: True for automation. Adds current prospectus,
+            confidence, review-reason and issue-term checks under the issue lock.
+            False is the explicit human-review path and still checks the captured
+            manual baseline, ownership, source identity, hashes and citations.
+        acknowledged_authority: Tokens from ``required_authority_acknowledgements``
+            that the human reviewer explicitly accepted (noncurrent or ambiguous
+            chronology, unknown prior source, changed stored terms). Every token
+            recomputed under the lock must be present. Has no effect in automatic
+            mode and never bypasses baseline checks.
+        now: Callable returning an aware review timestamp.
+        audit_recorder: Best-effort recorder invoked after the write commits.
+        session_factory: Caller-owned transaction context factory.
+
+    Returns:
+        The complete immutable manual revision committed with the proposal's
+        approved state and any verified issue terms.
+
+    Raises:
+        IpoNotFoundError: If the proposal or owning issue no longer exists.
+        IpoProposalConflictError: If the manual baseline is unknown/stale or an
+            automatic candidate lacks current source or issue-term authority.
+        IpoValidationError: If actor, clock, payload, source bytes, citations or
+            pending review state fail validation. No partial revision commits.
 
     Beginner note:
         Approval is an attestation: the reviewer becomes ``entered_by_email``
@@ -2129,6 +2435,14 @@ def approve_extraction_proposal(
         race rolls the attempted revision back completely.
     """
     reviewer = _manual_email(reviewed_by_email)
+    if (
+        isinstance(acknowledged_authority, str)
+        or not isinstance(acknowledged_authority, Collection)
+        or not all(isinstance(token, str) for token in acknowledged_authority)
+    ):
+        # A bare string or a legacy boolean must never pass as acknowledgement.
+        raise IpoValidationError("Authority acknowledgements must be a collection of decision tokens.")
+    acknowledged = frozenset(acknowledged_authority)
     reviewed_at = now()
     if not isinstance(reviewed_at, dt.datetime) or reviewed_at.tzinfo is None:
         raise IpoValidationError(
@@ -2159,6 +2473,8 @@ def approve_extraction_proposal(
         record.payload,
         source_content_sha256=record.source_content_sha256,
     )
+    if document.document_url != record.document_url or document.document_type not in {"drhp", "rhp"}:
+        raise IpoValidationError("The proposal source identity changed; use fresh manual review.")
     if document.content_sha256 != record.source_content_sha256:
         raise IpoValidationError(
             f"Extraction proposal {proposal_id} is stale because its source SHA "
@@ -2184,6 +2500,8 @@ def approve_extraction_proposal(
     )
 
     with session_factory() as session:
+        if not lock_ipo_scoring_state(session, record.issue_id):
+            raise IpoValidationError("IPO issue is missing its required manual baseline state.")
         current_proposal = get_ipo_extraction_proposal(session, proposal_id)
         if (
             current_proposal is None
@@ -2193,9 +2511,13 @@ def approve_extraction_proposal(
             raise IpoValidationError(
                 f"Extraction proposal {proposal_id} was reviewed concurrently."
             )
+        if _extraction_proposal_record(current_proposal) != record:
+            raise IpoValidationError("The proposal changed before approval; reload its review.")
+        _check_manual_baseline(record.baseline_manual_revision, get_ipo_manual_revision(session, record.issue_id))
         current_document = get_ipo_document(session, record.issue_id, document.id)
         if (
             current_document is None
+            or not same_source(document, _document_record(current_document))
             or current_document.document_url != document.document_url
             or current_document.document_type != document.document_type
             or current_document.content_sha256 != verified.content_sha256
@@ -2206,6 +2528,56 @@ def approve_extraction_proposal(
                 "changed before approval."
             )
         current_record = _document_record(current_document)
+        authority = _review_authority(session, record, current_record)
+        issue_term_values = authority.issue_term_values
+        inventory = authority.inventory
+        is_current = authority.is_current
+        unknown_prior_source = authority.unknown_prior_source
+        conflicting_terms = authority.conflicting_terms
+        proposed_high = issue_term_values.get("price_band_high")
+        if authority.price_band_low is not None and proposed_high is not None and (
+            proposed_high < authority.price_band_low
+        ):
+            raise IpoValidationError("The proposed cap price is below the recorded price-band floor.")
+        # Every authority input is read after the shared lock and before inserting
+        # evidence. Human acknowledgement cannot bypass the earlier baseline,
+        # source/citation checks, or weaken the strict automatic mode.
+        if require_current_candidate:
+            if record.confidence is not Confidence.HIGH or record.needs_review_reasons:
+                raise IpoProposalConflictError(
+                    "proposal_needs_review", "The extraction still requires human factual review."
+                )
+            if not is_current:
+                raise IpoProposalConflictError(
+                    "noncurrent_source", "The proposal is not bound to one unambiguous current prospectus."
+                )
+            # Public proposal insertion takes this same state lock. Fresh pending
+            # rows therefore include a writer that won before verification ended,
+            # while later writers wait until our complete evidence commit finishes.
+            pending_cohort = [_extraction_proposal_record(row) for row in list_ipo_extraction_proposal_rows(
+                session, issue_id=record.issue_id, status=IpoExtractionProposalStatus.PENDING.value,
+            )]
+            if has_conflicting_current_terms(record, inventory, pending_cohort):
+                raise IpoProposalConflictError(
+                    "conflicting_proposal_terms", "Current prospectus proposals contain conflicting issue terms."
+                )
+            if unknown_prior_source:
+                raise IpoProposalConflictError(
+                    "unknown_prior_manual_source", "The prior manual source requires human chronology review."
+                )
+            if conflicting_terms:
+                raise IpoProposalConflictError(
+                    "conflicting_issue_terms", "Verified proposal terms conflict with the recorded issue."
+                )
+        elif not {decision.token for decision in authority.decisions} <= acknowledged:
+            # Every change recomputed under the lock must have been accepted.
+            # A newer prospectus or changed term since the reviewer looked
+            # yields a new token, so an old acknowledgement cannot cover it.
+            raise IpoProposalConflictError(
+                "authority_decision_required",
+                "An explicit human decision is required for this source chronology or changed issue terms. "
+                "Reload the proposal to review the current authority changes.",
+            )
         inserted = insert_ipo_manual_extraction(
             session,
             record.issue_id,
@@ -2222,30 +2594,7 @@ def approve_extraction_proposal(
         # were verified by the same citation machinery. Applying them here
         # keeps the revision, the issue update, and the proposal transition in
         # one transaction, so a concurrent-review rollback undoes all three.
-        issue_term_values = {
-            field: Decimal(str(record.payload[field]))
-            for field in _ISSUE_TERM_FACT_FIELDS
-            if record.payload.get(field) is not None
-        }
         if issue_term_values:
-            # The issue row carries a CHECK requiring the cap to sit at or
-            # above a stored floor. Comparing here turns a genuine conflict
-            # into the same typed "needs review" error every other approval
-            # failure raises, instead of an IntegrityError surfacing as a raw
-            # traceback in the admin page and aborting an autonomous run.
-            issue_row = get_ipo_issue(session, record.issue_id)
-            stored_low = getattr(issue_row, "price_band_low", None)
-            proposed_high = issue_term_values.get("price_band_high")
-            if (
-                stored_low is not None
-                and proposed_high is not None
-                and proposed_high < Decimal(str(stored_low))
-            ):
-                raise IpoValidationError(
-                    f"Extraction proposal {proposal_id} claims a cap price below "
-                    "the price-band floor already recorded on the issue; it "
-                    "needs human review rather than automatic approval."
-                )
             update_ipo_issue_row(session, record.issue_id, issue_term_values)
         marked = mark_ipo_extraction_proposal_reviewed(
             session,
@@ -2306,6 +2655,131 @@ def approve_extraction_proposal(
             session_factory=session_factory,
         )
     return revision
+
+
+@dataclass(frozen=True)
+class _AuthorityReview:
+    """Authority facts for one proposal, read inside the caller's transaction.
+
+    Beginner note:
+        Approval (under the issue lock) and the review page (a plain read) both
+        build this from the same code, so the page can never offer a different
+        set of decisions than the ones approval will demand.
+    """
+
+    issue_term_values: dict[str, Decimal]
+    inventory: list[IpoDocumentRecord]
+    is_current: bool
+    unknown_prior_source: bool
+    conflicting_terms: bool
+    price_band_low: Decimal | None
+    decisions: tuple[IpoAuthorityDecision, ...]
+
+
+def _review_authority(session: Any, record: IpoExtractionProposalRecord, source: IpoDocumentRecord) -> _AuthorityReview:
+    """Compute chronology, prior-source and issue-term authority for a proposal.
+
+    Args:
+        session: Caller-owned transaction (locked for approval, plain for display).
+        record: The pending proposal being reviewed.
+        source: The proposal's own registered source document.
+
+    Returns:
+        The facts automatic approval checks, plus the human decisions a reviewer
+        must acknowledge, each with a token naming exactly what would change.
+
+    Raises:
+        IpoNotFoundError: If the owning issue no longer exists.
+    """
+    issue_term_values = {
+        field: Decimal(str(record.payload[field]))
+        for field in _ISSUE_TERM_FACT_FIELDS
+        if record.payload.get(field) is not None
+    }
+    inventory = [_document_record(row) for row in list_ipo_document_rows(session, record.issue_id)]
+    current_id = current_document_id(inventory)
+    is_current = current_id == source.id
+    latest_manual = get_latest_ipo_manual_extraction(session, record.issue_id)
+    dated_sources = {item.id: item for item in inventory
+                     if item.document_type in {"drhp", "rhp"} and item.filing_date is not None}
+    prior_source = (dated_sources.get(latest_manual.source_document_id)
+                    if latest_manual is not None and latest_manual.source_document_id is not None else None)
+    unknown_prior_source = latest_manual is not None and (
+        prior_source is None or prior_source.document_url != latest_manual.source_document_url
+        or prior_source.content_sha256 != latest_manual.source_content_sha256
+    )
+    current_issue = get_ipo_issue(session, record.issue_id)
+    if current_issue is None:
+        raise IpoNotFoundError(f"IPO issue {record.issue_id} was not found.")
+    changed_terms = {
+        field: (getattr(current_issue, field), proposed)
+        for field, proposed in issue_term_values.items()
+        if getattr(current_issue, field) is not None and getattr(current_issue, field) != proposed
+    }
+    decisions: list[IpoAuthorityDecision] = []
+    if not is_current:
+        current_label = str(current_id) if current_id is not None else "ambiguous"
+        decisions.append(IpoAuthorityDecision(
+            token=f"noncurrent_source:proposal_document={source.id}:current={current_label}",
+            description=(
+                f"This proposal's prospectus (document #{source.id}) is not the current one; "
+                + (f"the current prospectus is document #{current_id}." if current_id is not None
+                   else "no single current prospectus can be determined from the filing dates.")
+            ),
+        ))
+    if unknown_prior_source and latest_manual is not None:
+        decisions.append(IpoAuthorityDecision(
+            token=f"unknown_prior_source:manual_revision={latest_manual.id}",
+            description=(
+                f"The latest saved evidence (revision #{latest_manual.id}) comes from a source whose "
+                "chronology cannot be verified."
+            ),
+        ))
+    for field, (stored, proposed) in sorted(changed_terms.items()):
+        decisions.append(IpoAuthorityDecision(
+            token=f"changed_issue_terms:{field}:{stored}->{proposed}",
+            description=f"The recorded {field.replace('_', ' ')} {stored} would change to {proposed}.",
+        ))
+    return _AuthorityReview(
+        issue_term_values=issue_term_values,
+        inventory=inventory,
+        is_current=is_current,
+        unknown_prior_source=unknown_prior_source,
+        conflicting_terms=bool(changed_terms),
+        price_band_low=current_issue.price_band_low,
+        decisions=tuple(decisions),
+    )
+
+
+def required_authority_acknowledgements(
+    proposal_id: int, *, session_factory: SessionFactory = session_scope
+) -> tuple[IpoAuthorityDecision, ...]:
+    """List the authority changes a human must accept before approving a proposal.
+
+    Args:
+        proposal_id: Pending proposal shown on the review page.
+        session_factory: Short read transaction factory.
+
+    Returns:
+        Decisions whose tokens the reviewer passes back as
+        ``acknowledged_authority``; empty when approval needs no acknowledgement.
+
+    Raises:
+        IpoNotFoundError: If the proposal or its issue no longer exists.
+
+    Beginner note:
+        This is the single source of truth for the review page's checkbox, so
+        the UI cannot drift from the policy approval enforces. Approval
+        recomputes the same decisions under the issue lock, so anything that
+        changes in between produces a token the reviewer has not accepted.
+    """
+    with session_factory() as session:
+        row = get_ipo_extraction_proposal(session, proposal_id)
+        if row is None:
+            raise IpoNotFoundError(f"Extraction proposal {proposal_id} was not found.")
+        if row.document is None:
+            return ()
+        return _review_authority(session, _extraction_proposal_record(row), _document_record(row.document)).decisions
 
 
 def reject_extraction_proposal(
@@ -2437,21 +2911,47 @@ def _evaluate_issue_once(
     inputs_fingerprint: str | None = None,
     model_version: str = "ipo-001-v1",
     session_factory: SessionFactory = session_scope,
+    expected_revision: int | None = None,
+    publication_check: Callable[[], None] | None = None,
 ) -> tuple[IpoEvaluationRecord, bool]:
-    """Persist one semantic evaluation once and report whether this call won.
+    """Persist one immutable evaluation and optionally publish verified selection.
+
+    Args:
+        issue_id: Owner of all supplied source documents and resulting receipts.
+        score_input: Derived scorecard; public legacy callers remain history-only.
+        caution_flags: Optional caution receipt used by recommendation derivation.
+        inputs_fingerprint: Semantic identity of the complete detached inputs.
+        model_version: Version persisted without modifying older history.
+        session_factory: Caller-owned write scope for this single attempt.
+        expected_revision: Service-only captured revision enabling guarded publication.
+        publication_check: Optional service callback rejecting clock eligibility drift.
+
+    Returns:
+        The complete immutable pair and whether a new pair was inserted.
+
+    Raises:
+        IpoNotFoundError: If the issue no longer exists.
+        IpoScoringConflictError: If revision or live time eligibility changed.
+        IpoValidationError: If company/source ownership fails or an existing pair's
+            payload differs from the complete freshly derived candidate.
 
     Beginner note:
-        The three IPO-006 keyword arguments are optional so IPO-001 callers
-        keep their exact behavior. The scoring service passes a caution-flag
-        report (enforced inside ``build_recommendation``), the SHA-256
-        fingerprint of the evidence it consumed (the screener's idempotency
-        anchor), and its own model version; all three are persisted with the
-        immutable pair.
+        Conditional state UPDATE precedes subordinate reads and nested insertion,
+        holding the lock through commit. It establishes SQLite's outer transaction
+        so a late callback/selection failure also rolls back the saved pair. The
+        public evaluate_issue API never passes revision authority and cannot certify
+        caller-invented scorecards. Retry ownership stays with the scoring service.
     """
     score_result = score_ipo(score_input)
     recommendation = build_recommendation(score_result, caution_flags=caution_flags)
 
     with session_factory() as session:
+        if expected_revision is not None and not lock_ipo_scoring_state(
+            session, issue_id, expected_revision=expected_revision
+        ):
+            if get_ipo_issue(session, issue_id) is None:
+                raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
+            raise IpoScoringConflictError("IPO inputs changed before publication.")
         issue = get_ipo_issue(session, issue_id)
         if issue is None:
             raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
@@ -2519,9 +3019,48 @@ def _evaluate_issue_once(
                 for flag in recommendation.caution_flags
             ],
         }
-        score_row, recommendation_row, inserted = insert_ipo_evaluation(
-            session, issue_id, score_values, recommendation_values
+        # Look up an existing semantic receipt first. Relying on the unique index
+        # alone made every unchanged re-run raise a unique violation inside a
+        # savepoint (logged as an ERROR by PostgreSQL, burning a sequence value).
+        # The IntegrityError path inside insert_ipo_evaluation still settles the
+        # genuine race where two writers insert the same fingerprint at once.
+        existing = (
+            get_ipo_evaluation_rows_by_fingerprint(
+                session, issue_id, model_version=model_version, inputs_fingerprint=inputs_fingerprint
+            )
+            if inputs_fingerprint
+            else None
         )
+        if existing is not None:
+            score_row, recommendation_row, inserted = existing[0], existing[1], False
+        else:
+            score_row, recommendation_row, inserted = insert_ipo_evaluation(
+                session, issue_id, score_values, recommendation_values
+            )
+        if expected_revision is not None:
+            # A legacy caller can claim the same fingerprint for arbitrary factors.
+            # Check full content under the lock before granting that row authority;
+            # raising rolls back this attempt without rewriting history or state.
+            if not inserted and not ipo_evaluation_payload_matches(
+                score_row,
+                recommendation_row,
+                score_values=score_values,
+                recommendation_values=recommendation_values,
+            ):
+                # Not retryable: the unique index blocks inserting the correct
+                # receipt, so only a model-version bump can resolve the mismatch.
+                raise IpoReceiptDerivationChangedError(
+                    "Stored IPO evaluation payload does not match current derived evidence. If scoring "
+                    "output changed on purpose, bump SCREENER_MODEL_VERSION (backend/ipo/scoring/service.py)."
+                )
+            # Check the clock after insertion too: crossing eligibility must
+            # roll back the complete outer transaction, including its savepoint.
+            if publication_check is not None:
+                publication_check()
+            select_ipo_current_evaluation(
+                session, issue_id, score_row.id, input_revision=expected_revision,
+                verified_at=dt.datetime.now(dt.UTC),
+            )
         return _evaluation_record(score_row, recommendation_row), inserted
 
 
@@ -2586,9 +3125,9 @@ def get_latest_evaluation(
 ) -> IpoEvaluationRecord | None:
     """Return the newest complete evaluation record for one issue, if any.
 
-    The IPO-006 scoring service compares its freshly computed inputs
-    fingerprint against this record to decide whether a re-score would be a
-    byte-identical no-op, which is what makes ``run_ipo_screener`` idempotent.
+    This is explicitly historical ordering, not the currently verified receipt.
+    Actionable consumers must use ``get_current_evaluation`` from the scoring
+    service, because returning to older semantic inputs may reselect older history.
 
     Beginner note:
         “Latest” is a display convenience, not an in-place update: every
@@ -2631,11 +3170,13 @@ def get_latest_subscription(
 def get_latest_recommendation(
     issue_id: int, *, session_factory: SessionFactory = session_scope
 ) -> IpoRecommendationResult | None:
-    """Return the newest recommendation for an issue, or ``None`` if unscored.
+    """Return the newest historical recommendation, or ``None`` if unscored.
 
     Reads only the most recent evaluation pair (``LIMIT 1``) rather than loading
     the full append-only history. A missing issue still raises ``IpoNotFoundError``
     so callers can distinguish "no such issue" from "issue exists but unscored".
+    It does not certify current freshness; use ``get_current_evaluation`` for
+    actionable decisions.
     """
     with session_factory() as session:
         if get_ipo_issue(session, issue_id) is None:

@@ -16,15 +16,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ipo_manual_support import manual_payload as _payload
 
 from backend.ipo.financials.ratio_engine import IpoRatioName
 from backend.ipo.manual_extraction import (
-    IpoAmountUnit,
-    IpoManualExtractionData,
-    IpoManualPeriodData,
     IpoPeerMetric,
-    IpoPeerValuationData,
-    IpoShareUnit,
 )
 from backend.ipo.models import (
     Confidence,
@@ -47,79 +43,6 @@ from backend.ipo.repository import (
     submit_manual_extraction,
 )
 from backend.storage.ipo_repository import update_ipo_document_cache_if_source_matches
-
-
-def _payload(*, source_document_id: int, net_worth: str = "80") -> IpoManualExtractionData:
-    """Build one complete revision suitable for repository scenarios.
-
-    Beginner note:
-        Repository tests focus on transactions and provenance, so this helper keeps
-        the domain payload valid and lets each scenario vary only the source row or
-        business fact it needs to exercise.
-    """
-    periods = tuple(
-        IpoManualPeriodData(
-            period_end=dt.date(year, 3, 31),
-            revenue=Decimal(str(100 + year - 2023)),
-            revenue_page=100 + year - 2023,
-            ebitda=Decimal("20"),
-            ebitda_page=110 + year - 2023,
-            pat=Decimal("10"),
-            pat_page=120 + year - 2023,
-            profit_before_tax=Decimal("12"),
-            profit_before_tax_page=123 + year - 2023,
-            finance_cost=Decimal("2"),
-            finance_cost_page=126 + year - 2023,
-        )
-        for year in (2023, 2024, 2025)
-    )
-    return IpoManualExtractionData(
-        source_document_id=source_document_id,
-        financial_amount_unit=IpoAmountUnit.CRORE_INR,
-        issue_amount_unit=IpoAmountUnit.CRORE_INR,
-        equity_share_unit=IpoShareUnit.LAKH_SHARES,
-        periods=periods,
-        net_worth=Decimal(net_worth),
-        net_worth_page=130,
-        total_debt=Decimal("12"),
-        total_debt_page=131,
-        cash=Decimal("5"),
-        cash_page=132,
-        cash_flow_from_operations=Decimal("14"),
-        cash_flow_from_operations_page=133,
-        equity_shares=Decimal("50"),
-        equity_shares_page=134,
-        eps=Decimal("2.50"),
-        eps_page=135,
-        nav_book_value=Decimal("18.75"),
-        nav_book_value_page=136,
-        objects_of_issue="Build a plant and repay borrowings.",
-        objects_of_issue_page=137,
-        fresh_issue_amount=Decimal("300"),
-        fresh_issue_amount_page=138,
-        ofs_amount=Decimal("0"),
-        ofs_amount_page=139,
-        promoter_holding_pre_issue=Decimal("75.25"),
-        promoter_holding_pre_issue_page=140,
-        promoter_holding_post_issue=Decimal("56.44"),
-        promoter_holding_post_issue_page=141,
-        total_assets=Decimal("150"),
-        total_assets_page=142,
-        current_liabilities=Decimal("45"),
-        current_liabilities_page=143,
-        post_issue_equity_shares=Decimal("60"),
-        post_issue_equity_shares_page=144,
-        peers=(
-            IpoPeerValuationData(
-                company_name="Peer One Ltd",
-                source_page=210,
-                metrics={
-                    IpoPeerMetric.EPS: Decimal("8.25"),
-                    IpoPeerMetric.PE: Decimal("21.40"),
-                },
-            ),
-        ),
-    )
 
 
 def _cached_document(file_session_factory, data_dir: Path, *, document_type: str = "rhp"):
@@ -414,3 +337,81 @@ def test_document_deletion_retains_immutable_source_snapshots(
     assert retained.source_document_url == document.document_url
     assert retained.source_record_hash == document.record_hash
     assert retained.source_content_sha256 == digest
+
+
+def test_bound_manual_draft_rejects_a_later_backdated_save(file_session_factory, tmp_path):
+    """An old browser draft must not replace a correction, even if backdated."""
+    from backend.ipo import repository
+
+    issue, document, _path, _digest = _cached_document(file_session_factory, tmp_path)
+    assert hasattr(repository, "load_manual_edit_context"), "manual drafts need a coherent source-bound baseline"
+    context = repository.load_manual_edit_context(issue.id, document.id, session_factory=file_session_factory)
+    assert context.manual_revision == 0
+    first = submit_manual_extraction(
+        issue.id, _payload(source_document_id=document.id), entered_by_email="admin@example.com",
+        expected_context=context, data_dir=tmp_path, session_factory=file_session_factory,
+    )
+    newer = repository.load_manual_edit_context(issue.id, document.id, session_factory=file_session_factory)
+    assert newer.manual_revision == 1
+    assert newer.latest_profile is not None
+    assert newer.latest_profile.id == first.id
+    submit_manual_extraction(
+        issue.id, _payload(source_document_id=document.id, net_worth="90"),
+        entered_by_email="admin@example.com", expected_context=newer, data_dir=tmp_path,
+        now=lambda: dt.datetime(2000, 1, 1, tzinfo=dt.UTC), session_factory=file_session_factory,
+    )
+    with pytest.raises(repository.IpoProposalConflictError) as error:
+        submit_manual_extraction(
+            issue.id, _payload(source_document_id=document.id, net_worth="70"),
+            entered_by_email="admin@example.com", expected_context=newer, data_dir=tmp_path,
+            session_factory=file_session_factory,
+        )
+    assert error.value.code == "manual_revision_changed"
+    assert len(list_manual_extractions(issue.id, session_factory=file_session_factory)) == 2
+
+
+
+def test_programmatic_manual_save_captures_before_file_verification(
+    file_session_factory, tmp_path: Path, monkeypatch,
+) -> None:
+    """Omitted browser context still protects a direct call's verification window.
+
+    Beginner note:
+        A real nested human save commits after the outer call captured its
+        baseline but before hashing returns. The outer save must fail, preserving
+        the human correction and exactly one generation increment.
+    """
+    from backend.ipo import repository
+
+    issue, document, _path, _digest = _cached_document(file_session_factory, tmp_path)
+    verify = repository.verify_cached_document_file
+    inserted = False
+    def concurrent_save(source, **kwargs):
+        """Commit a nested human correction while the outer save is verifying.
+
+        Args:
+            source: Original cached source forwarded to the real verifier.
+            **kwargs: Cache-verification options forwarded unchanged.
+
+        Returns:
+            The original verified-cache result after the human write commits.
+
+        Beginner note:
+            Set the one-shot flag before the nested public save because it uses
+            this verifier too. Returning the original result lets the outer call
+            continue and prove that its final baseline check detects the edit.
+        """
+        nonlocal inserted
+        result = verify(source, **kwargs)
+        if not inserted:
+            inserted = True
+            repository.submit_manual_extraction(issue.id, _payload(source_document_id=document.id, net_worth="99"),
+                entered_by_email="human@example.com", data_dir=tmp_path, session_factory=file_session_factory)
+        return result
+    monkeypatch.setattr(repository, "verify_cached_document_file", concurrent_save)
+    with pytest.raises(repository.IpoProposalConflictError) as error:
+        repository.submit_manual_extraction(issue.id, _payload(source_document_id=document.id),
+            entered_by_email="stale@example.com", data_dir=tmp_path, session_factory=file_session_factory)
+    assert error.value.code == "manual_revision_changed"
+    records = repository.list_manual_extractions(issue.id, session_factory=file_session_factory)
+    assert len(records) == 1 and records[0].net_worth == Decimal("99")

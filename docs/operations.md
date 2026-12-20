@@ -269,6 +269,15 @@ suppressed. Review pending proposals under **Admin IPO extraction**. Approval
 rehashes the cached bytes and atomically inserts the manual revision and review
 transition; rejection preserves the attributable review record.
 
+**After deploying IPO-014 (`20260927ipo014`).** Every proposal that was pending
+before the migration has no trusted manual baseline, and a proposal whose
+baseline went stale (a human saved evidence while the agent ran) can never be
+approved either. Each still occupies its document's single pending slot, so
+`--extract` and `--force-extract` keep skipping that document. Reject such
+proposals on the **Admin IPO extraction** page (the page says which ones), then
+re-run `python -m backend.jobs.run_ipo_screener --extract` to draft fresh,
+baseline-bound proposals.
+
 PDF parsing runs in a short-lived spawned worker. The defaults are 60 seconds,
 800 pages, 20 tables per page, 250 rows per table, 50 columns per row, 100,000
 cells per document, 200 characters per cell, 20,000 text characters per page,
@@ -300,6 +309,26 @@ of creating duplicate rows. GMP numbers must share the same sentence/clause
 and result field as `GMP`/`grey market premium` and be at most 40 characters
 away. Results are deduplicated and sorted by semantic hash before aggregation,
 so duplicates and provider ordering cannot change influence.
+
+### After deploying a new IPO scorer version (IPO-013)
+
+The dashboard's Recommended / Not Recommended sections, and the screener's
+`rating` column, show only *verified current* evaluations (see
+[IPO-013](architecture/ipo-013-current-evaluation-state.md)). A deploy that bumps
+`SCREENER_MODEL_VERSION` (IPO-013 itself moved it to `ipo-013-v3`) leaves every
+stored verdict "Historical" until it is re-scored, so those sections are empty
+right after the deploy. Re-score once, straight after deploying; it makes no
+filing, download or web calls:
+
+```bash
+python -m backend.jobs.run_ipo_screener --skip-scan --skip-download --skip-enrich
+```
+
+(or use **Re-score all issues** on the IPO dashboard). If a rescore instead
+fails with `IpoReceiptDerivationChangedError`, the scoring code changed its
+output without a version bump: bump `SCREENER_MODEL_VERSION` in
+`backend/ipo/scoring/service.py`, regenerate the receipt golden with
+`UPDATE_GOLDEN=1 python -m pytest tests/test_ipo_scoring_service.py`, and redeploy.
 
 The shared provider client streams at most 1 MiB before JSON decoding and caps
 each string field at 2,000 characters. Missing, malformed, or understated

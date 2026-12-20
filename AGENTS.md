@@ -139,8 +139,17 @@ python -m pip_audit -r constraints.txt
 docker build --tag streamlit-scanner-app:ci .
 docker compose config
 docker compose up --build --wait --wait-timeout 180
+# ...then runs migrations + repository writes inside the image against
+# disposable Postgres databases (never the application database):
+docker compose run --rm -T --no-deps -e SCANNER_TEST_POSTGRES_ADMIN_URL -e DATABASE_URL=sqlite:// -e ALERT_ENABLED=false scanner-ui python -m backend.storage.verification_smoke
 docker compose down --volumes --remove-orphans
 ```
+
+**PostgreSQL lane.** CI also sets `SCANNER_TEST_POSTGRES_ADMIN_URL` (a disposable
+test server's maintenance URL, role with CREATEDB) and `SCANNER_REQUIRE_POSTGRES_TESTS=1`,
+so the PostgreSQL fixtures in `tests/conftest.py` run instead of skipping. Locally they
+skip unless you export the URL for a **test** server; a green local run without it has
+not exercised that lane. See [storage-persistence](docs/architecture/components/storage-persistence.md).
 
 Coverage floor is **89%** (measured ~89.7%). Headroom is deliberately thin, so a
 sizeable untested addition fails the gate rather than quietly eroding the suite.
@@ -170,7 +179,10 @@ is hand-written migrations that the Alembic drift guard covers instead.
   `test_pre_commit_ruff_rev_matches_the_constraints_pin`**: bump the ruff-pre-commit `rev` in
   `.pre-commit-config.yaml` in that same PR (the pre-commit ecosystem deliberately skips the
   ruff hook). A Python base-image bump changes the deployment target, and a Postgres major
-  needs a dump/restore, so neither is a routine merge.
+  needs a dump/restore, so neither is a routine merge. **A Dependabot Compose Postgres PR is
+  expected to fail `test_ci_requires_real_postgres_and_application_image_smoke`**: Dependabot
+  does not bump workflow `services.*.image`, so update the `postgres` service image in
+  `.github/workflows/quality-and-security.yml` to the same tag in that PR.
 - **Changing a deterministic screener's output ⇒ regenerate goldens** with
   `UPDATE_GOLDEN=1 python -m pytest tests/test_screener_golden_outputs.py` and **review the
   JSON diff** before committing.
