@@ -221,7 +221,7 @@ def test_conflicting_fallback_is_off_by_default():
 
 def test_impossible_bar_plans_a_window_refetch_before_dropping():
     frame = _valid_candles()
-    frame.loc[1, "low"] = frame.loc[1, "high"]  # low == high but open sits below
+    frame.loc[1, "low"] = frame["high"].loc[1]  # low == high but open sits below
 
     plan = _plan(frame)
 
@@ -234,7 +234,7 @@ def test_impossible_bar_plans_a_window_refetch_before_dropping():
 
 def test_dropping_an_impossible_bar_leaves_the_rest_scannable():
     frame = _valid_candles()
-    frame.loc[1, "low"] = frame.loc[1, "high"]
+    frame.loc[1, "low"] = frame["high"].loc[1]
 
     repaired, applied = apply_frame_actions(frame, _plan(frame))
 
@@ -332,7 +332,7 @@ def test_drop_budget_tolerates_an_empty_starting_frame():
 
 def test_unsorted_rows_are_sorted_without_losing_any():
     frame = _valid_candles().iloc[::-1].reset_index(drop=True)
-    frame.loc[0, "low"] = frame.loc[0, "high"]  # force a plan to exist
+    frame.loc[0, "low"] = frame["high"].loc[0]  # force a plan to exist
 
     repaired, applied = apply_frame_actions(frame, _plan(frame))
 
@@ -344,7 +344,7 @@ def test_unsorted_rows_are_sorted_without_losing_any():
 def test_apply_frame_actions_reports_only_the_actions_that_changed_something():
     """A planned action that turns out to be a no-op must not be reported."""
     frame = _valid_candles()
-    frame.loc[1, "low"] = frame.loc[1, "high"]
+    frame.loc[1, "low"] = frame["high"].loc[1]
     plan = _plan(frame)
 
     # Drop the offending row up front; the planned drop is now a no-op.
