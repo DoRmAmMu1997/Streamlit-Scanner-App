@@ -69,6 +69,24 @@ class MyScanner(BaseScanner):
         }
 ```
 
+Finish the module with its compatibility aliases, bound explicitly to one
+module-local instance. Tests and older callers import a screener as a module
+(`module.run(...)`, `module.SCREENER`, `module.RESULT_COLUMNS`), so a candle
+screener should end with:
+
+```python
+_scanner = MyScanner()
+SCREENER = _scanner.SCREENER
+RESULT_COLUMNS = _scanner.result_columns
+run = _scanner.run
+build_chart = _scanner.build_chart
+```
+
+There is no export helper to call: plain assignments show readers exactly which
+names the module promises. Keep all four even without a chart, because the
+inherited `build_chart` simply returns `None`. Only the event-driven IPO screener,
+which has no candles, binds just `SCREENER` and `run`.
+
 Provenance is technically optional at the persistence boundary (a row without it
 gets conservative empty defaults), but **PROV-002 expects every screener to
 supply it** so the history page can answer "why was this shortlisted?" —
