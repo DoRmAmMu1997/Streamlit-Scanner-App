@@ -274,7 +274,9 @@ allowlist gate. Full details and the **accepted residual risks**:
 - **Deploy / ops:** [deployment-runtime](docs/architecture/components/deployment-runtime.md) ·
   [operations runbook](docs/operations.md)
 - **Decision/audit history:** [audit-2026-06 register](docs/architecture/audit-2026-06.md)
-  (read before re-flagging "findings" — documents known false alarms). ADRs live under
+  (read before re-flagging "findings" — documents known false alarms) ·
+  [modernization delivery ledger](docs/architecture/astra-modernization-status.md)
+  (September 2026 "Astra" modernization plan: merged packages and open follow-up PRs). ADRs live under
   `docs/architecture/` — e.g. the
   [repository-boundary ADR](docs/architecture/refactor-002-repository-boundary.md) (REFACTOR-002).
 

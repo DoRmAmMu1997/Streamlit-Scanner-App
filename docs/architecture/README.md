@@ -97,6 +97,7 @@ and dashboard freshness/provenance.
 - **[auth-003-handoff.md](auth-003-handoff.md)** — AUTH-003 build brief for the `backend/auth/roles.py` policy + `user_roles` table/migration + repository + `require_capability` enforcement + the admin Roles page + tests.
 - **[ai-execution-boundaries.md](ai-execution-boundaries.md)** — current-role authorization for retained scan/fundamentals state, explicit no-built-in Agent SDK tools for all four MCP agents, and typed fail-closed IPO SDK outcomes.
 - **[audit-2026-06.md](audit-2026-06.md)** — June–July 2026 codebase audit and hardening register through PR #107: what was found, fixed, rejected, and deferred across both review waves.
+- **[astra-modernization-status.md](astra-modernization-status.md)** — delivery ledger for the approved September 2026 ("Astra") modernization plan: merged packages, historical verification and the open follow-up PRs.
 
 ## Conventions
 

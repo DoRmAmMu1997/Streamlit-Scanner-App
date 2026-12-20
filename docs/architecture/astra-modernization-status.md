@@ -1,6 +1,6 @@
 # Approved modernization implementation status
 
-This is a delivery ledger for the [approved plan](../superpowers/plans/2026-09-06-astra-modernization.md), last updated on 2026-09-29. GitHub readback confirms that the implementation PRs below and the original audit PR #118 were merged on September 24. Subsequent dependency and CI updates are also merged, and the current baseline is `2d352c2964b330c4b8f52e9980edf599c05719bc`. The remaining packages are still in progress. Merge and production deployment remain with the repository owner; this record does not establish deployment.
+This is a delivery ledger for the [approved plan](../superpowers/plans/2026-09-06-astra-modernization.md), last updated on 2026-12-20. GitHub readback confirms that the implementation PRs below and the original audit PR #118 were merged on September 24. Subsequent dependency and CI updates are also merged, and the current baseline is `205232e4` on `main`. The remaining packages are tracked by the open pull requests linked under "Work still required"; a package with no linked PR has not been published yet. Merge and production deployment remain with the repository owner; this record does not establish deployment.
 
 ## Merged packages and historical verification
 
@@ -30,13 +30,13 @@ The repository now supports **Python 3.12, 3.13 and 3.14**, deploys Python 3.14,
 
 | Package | Current state | Completion requirement |
 |---|---|---|
-| IPO current score and freshness | ADR and shared revision-lock interface recorded; implementation started on the forward-return schema branch. | Complete state selection, bounded retries, time-derived freshness and `20260921ipo013` migration. |
-| IPO proposal approval and editing | Approved requirements recorded. | Implement document chronology/manual-baseline protection and source-bound forms after scoring state. |
-| Shared evidence validation | Isolated implementation package started. | Unify URL/hash/label contracts and cache rejection, retain compatibility and verify all consumers. |
-| Maintenance/dependencies | Weekly updates and runtime/dependency upgrades have merged; isolated follow-up package is based on current `main`. | Complete service extraction, unused compatibility cleanup, optional indicator verification and reviewed commit-SHA pins for the current Actions versions. |
-| Database verification | Deliberate schema-drift regressions written. | Strengthen comparison; run disposable PostgreSQL integration and migration/repository deployment smoke. |
-| Streamlit workflows | Approved requirements recorded; waits for underlying role/IPO behavior. | Group navigation, improve evidence comparison/status, add safe selected/stale rescoring and failed-item retry; browser-test isolated data. |
-| Audit/documentation and final review | Original #118 has merged; this follow-up saves the approved plan and current delivery ledger. | Reconcile living docs, integrated schema chain, final security coverage, technical-debt/general review and delivery evidence. |
+| IPO current score and freshness | Open PR [#150](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/150) (`20260921ipo013`), under review. | Complete state selection, bounded retries, time-derived freshness and `20260921ipo013` migration. |
+| IPO proposal approval and editing | Open PR [#157](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/157) (`20260927ipo014`), stacked on #155, under review. | Implement document chronology/manual-baseline protection and source-bound forms after scoring state. |
+| Shared evidence validation | Open PR [#156](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/156), under review. | Unify URL/hash/label contracts and cache rejection, retain compatibility and verify all consumers. |
+| Maintenance/dependencies | Weekly updates and runtime/dependency upgrades have merged. Open PR [#149](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/149) covers the unused compatibility cleanup; the other items have no PR yet. | Complete service extraction, unused compatibility cleanup, optional indicator verification and reviewed commit-SHA pins for the current Actions versions. |
+| Database verification | Open PR [#155](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/155), stacked on #150, under review. | Strengthen comparison; run disposable PostgreSQL integration and migration/repository deployment smoke. |
+| Streamlit workflows | Approved requirements recorded; no PR yet. Waits for the underlying role/IPO behavior. | Group navigation, improve evidence comparison/status, add safe selected/stale rescoring and failed-item retry; browser-test isolated data. |
+| Audit/documentation and final review | Original #118 has merged; open PR [#148](https://github.com/DoRmAmMu1997/Streamlit-Scanner-App/pull/148) saves the approved plan and this ledger. | Reconcile living docs, integrated schema chain, final security coverage, technical-debt/general review and delivery evidence. |
 
 ## Schema and evidence boundaries
 
