@@ -1099,8 +1099,8 @@ that avoids surprise failures:
    dependency, update that policy test (and `constraints.txt`) in the same
    commit - that is the test doing its job of making such changes explicit.
 
-The workflow runs every gate on Python 3.12, 3.13 and 3.14. 3.14 is the
-deployment target (the Dockerfile base image), and 3.12 is the oldest supported
+The workflow runs every gate on Python 3.13, 3.14 and 3.15. 3.15 is the
+deployment target (the Dockerfile base image), and 3.13 is the oldest supported
 interpreter, which Ruff and mypy target. `tests/test_supply_chain_policy.py`
 fails if the deployed version leaves the matrix or the static-check targets stop
 matching its oldest leg.

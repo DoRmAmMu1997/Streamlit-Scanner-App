@@ -14,14 +14,14 @@
 line-length = 120
 # The oldest Python CI tests (see .github/workflows/quality-and-security.yml);
 # tests/test_supply_chain_policy.py keeps this equal to the matrix minimum.
-target-version = "py312"
+target-version = "py313"
 
 [tool.ruff.lint]
 # E/W   pycodestyle errors and warnings
 # F     pyflakes (undefined names, unused imports/variables)
 # I     import sorting
 # B     flake8-bugbear (likely bugs: mutable defaults, loop-var closures, ...)
-# UP    pyupgrade (modern 3.12+ syntax)
+# UP    pyupgrade (modern 3.13+ syntax)
 # C4    comprehension correctness/efficiency
 # SIM   simplifiable code
 # RUF   Ruff-native checks (mutable class defaults, unused noqa, ...)
@@ -46,7 +46,7 @@ external = ["BLE"]
 [tool.mypy]
 # The oldest Python CI tests; local development may run newer. Pinning the
 # target version keeps local runs honest about what CI will accept.
-python_version = "3.12"
+python_version = "3.13"
 # QUAL-004 started tests/ adoption module-by-module (conftest + the two
 # policy/guard tests); QUAL-007 finished it — the whole test tree is checked,
 # so a fixture or fake that drifts from the typed application API fails here

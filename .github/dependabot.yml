@@ -75,7 +75,7 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # Deployment base image (Dockerfile: python:3.14-slim-bookworm). A newer
+  # Deployment base image (Dockerfile: python:3.15-slim-bookworm). A newer
   # Python here changes the deployment target, so its PR fails the policy test
   # until that version joins the CI matrix; decide then whether to drop the
   # oldest leg (and move Ruff/mypy's target with it). Not a routine bump.
