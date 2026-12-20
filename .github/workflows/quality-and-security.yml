@@ -29,7 +29,7 @@ jobs:
     # UUID databases, never the configured maintenance/application database.
     services:
       postgres:
-        image: postgres:18-bookworm
+        image: postgres:19-bookworm
         env:
           POSTGRES_USER: scanner_test
           POSTGRES_PASSWORD: scanner_ci_only

@@ -345,3 +345,77 @@ def test_image_sources_are_read_only_and_outside_runtime_data(
     else:
         verify_relocated_universe_sources()
     assert source.read_text(encoding="utf-8") == content
+
+
+def _drop_failing_engine(commands: list[str]):
+    """Return a fake engine whose second connection (the DROP) fails.
+
+    Beginner note:
+        The first connection runs CREATE normally; the cleanup connection then
+        fails, which is exactly when an in-flight error used to be replaced.
+    """
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    @contextmanager
+    def connection():
+        """Fail the cleanup connection; record the CREATE statement."""
+        if commands:
+            raise RuntimeError("server went away during cleanup")
+        yield SimpleNamespace(exec_driver_sql=commands.append)
+
+    return SimpleNamespace(connect=connection, dispose=lambda: None)
+
+
+def test_cleanup_failure_does_not_mask_the_original_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller's real exception must survive a failed scratch-database DROP.
+
+    Beginner note:
+        Raising the cleanup error from ``finally`` used to replace the in-flight
+        exception, so CI showed only "Cannot clean up …" and hid the assertion
+        that actually failed.
+    """
+    from backend.storage import verification_database
+
+    commands: list[str] = []
+    monkeypatch.setattr(verification_database, "create_engine", lambda *_a, **_k: _drop_failing_engine(commands))
+    with pytest.raises(LookupError, match="real test failure"), verification_database.disposable_postgres_database(
+        "postgresql://fixture:fixture@127.0.0.1/postgres"
+    ):
+        raise LookupError("real test failure")
+    assert commands and commands[0].startswith("CREATE DATABASE")
+
+
+def test_cleanup_failure_is_reported_when_nothing_else_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean body still learns that its scratch database could not be dropped."""
+    from backend.storage import verification_database
+
+    commands: list[str] = []
+    monkeypatch.setattr(verification_database, "create_engine", lambda *_a, **_k: _drop_failing_engine(commands))
+    with (
+        pytest.raises(RuntimeError, match="Cannot clean up disposable PostgreSQL database scanner_verify_"),
+        verification_database.disposable_postgres_database("postgresql://fixture:fixture@127.0.0.1/postgres"),
+    ):
+        pass
+
+
+def test_smoke_cli_timeout_names_the_scratch_databases_to_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A killed child cannot clean up, so the operator must be told what is left.
+
+    Beginner note:
+        ``subprocess.run`` kills the child on timeout before its cleanup blocks
+        run, leaving ``scanner_verify_<uuid>`` databases on the test server.
+    """
+    from backend.storage import verification_smoke
+
+    def timeout(*args, **kwargs):
+        """Model the 180-second budget expiring."""
+        raise subprocess.TimeoutExpired(cmd="verification", timeout=180)
+
+    monkeypatch.setenv("SCANNER_TEST_POSTGRES_ADMIN_URL", "postgresql://fixture:fixture@127.0.0.1/postgres")
+    monkeypatch.setattr(verification_smoke.subprocess, "run", timeout)
+    with pytest.raises(SystemExit) as exit_info:
+        verification_smoke.main()
+    message = str(exit_info.value)
+    assert "timed out" in message and "scanner_verify_" in message
+    assert "fixture:fixture" not in message
