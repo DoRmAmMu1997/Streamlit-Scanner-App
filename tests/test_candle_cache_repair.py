@@ -119,7 +119,7 @@ def test_impossible_bar_is_refetched_and_then_dropped_when_still_bad(tmp_path: P
     """The TVSHLTD case: Dhan re-serves the same bad bar, so we drop that day."""
     dates = _recent_dates(5)
     dirty = _candles(dates)
-    dirty.loc[2, "low"] = dirty.loc[2, "high"]  # open now sits below the low
+    dirty.loc[2, "low"] = dirty["high"].loc[2]  # open now sits below the low
     # The vendor hands back exactly the same impossible bar.
     client = RecordingClient(dirty.iloc[[2]].copy())
     loader = _loader(tmp_path, client)
@@ -159,7 +159,7 @@ def test_window_refetch_keeps_history_outside_the_window(tmp_path: Path):
     """A bounded probe must never truncate the file to just that window."""
     dates = _recent_dates(10)
     dirty = _candles(dates)
-    dirty.loc[8, "low"] = dirty.loc[8, "high"]
+    dirty.loc[8, "low"] = dirty["high"].loc[8]
     fixed = _candles([dates[8]])
     client = RecordingClient(fixed)
     loader = _loader(tmp_path, client)

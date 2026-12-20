@@ -380,8 +380,10 @@ def detect_market_structure(
     lows = work["low"].to_numpy(dtype="float64")
     closes = work["close"].to_numpy(dtype="float64")
 
-    high_positions = list(np.where(pivot_highs(work["high"], left, right).to_numpy())[0])
-    low_positions = list(np.where(pivot_lows(work["low"], left, right).to_numpy())[0])
+    # Plain Python ints, not numpy integers: these positions feed the
+    # ``list[tuple[int, str, float]]`` break events below.
+    high_positions = [int(p) for p in np.where(pivot_highs(work["high"], left, right).to_numpy())[0]]
+    low_positions = [int(p) for p in np.where(pivot_lows(work["low"], left, right).to_numpy())[0]]
 
     # Latest confirmed swing high / low (used as the breakable reference levels).
     if high_positions:
@@ -492,8 +494,9 @@ def detect_order_blocks(
     lows = work["low"].to_numpy(dtype="float64")
     closes = work["close"].to_numpy(dtype="float64")
 
-    high_positions = list(np.where(pivot_highs(work["high"], left, right).to_numpy())[0])
-    low_positions = list(np.where(pivot_lows(work["low"], left, right).to_numpy())[0])
+    # Plain Python ints, matching ``_latest_break``'s ``list[int]`` parameter.
+    high_positions = [int(p) for p in np.where(pivot_highs(work["high"], left, right).to_numpy())[0]]
+    low_positions = [int(p) for p in np.where(pivot_lows(work["low"], left, right).to_numpy())[0]]
 
     blocks: list[dict[str, Any]] = []
 
