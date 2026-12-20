@@ -20,8 +20,9 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any, cast
 from backend.audit import record_audit_event
 from backend.config import get_settings
 from backend.ipo.approval import (
+    IpoAuthorityDecision,
     IpoManualEditContext,
     current_document_id,
     has_conflicting_current_terms,
@@ -94,6 +96,7 @@ from backend.ipo.scoring.state import (
     IpoScoringSnapshot,
     IpoScoringStateRecord,
     normalize_scoring_time,
+    pause_before_retry,
 )
 from backend.observability import (
     EVENT_IPO_DOCUMENT_DOWNLOAD_COMPLETED,
@@ -785,29 +788,41 @@ def load_manual_edit_context(
     Raises:
         IpoNotFoundError: If the issue or owned source is absent.
         IpoValidationError: If required state is missing.
+        IpoProposalConflictError: If evidence kept changing across three attempts.
 
     Beginner note:
-        Lock first, then read every component. Separate READ COMMITTED reads
-        could otherwise pair yesterday's form values with today's generation.
-        The lock is released before PDF parsing, hashing, agent retries or UI work.
+        This runs on every rerun of the admin pages, so it takes no write lock
+        (a lock here meant a database-wide write lock on SQLite per render).
+        Coherence comes from ordering instead: read the manual generation and
+        scoring revision FIRST, then every component, then both scalars again.
+        A revision committed in between changes the scalars, so the attempt is
+        discarded; reading the generation first is what makes "old generation
+        paired with a newer profile" impossible. Saves and approvals still lock
+        and recheck the generation and source before writing anything.
     """
-    with session_factory() as session:
-        if not lock_ipo_scoring_state(session, issue_id):
-            if get_ipo_issue(session, issue_id) is None:
+    for attempt in range(3):
+        pause_before_retry(attempt)
+        with session_factory() as session:
+            before = (get_ipo_manual_revision(session, issue_id), get_ipo_scoring_state_values(session, issue_id))
+            issue = get_ipo_issue(session, issue_id)
+            if issue is None:
                 raise IpoNotFoundError(f"IPO issue {issue_id} was not found.")
-            raise IpoValidationError("IPO issue is missing its required manual baseline state.")
-        issue = get_ipo_issue(session, issue_id)
-        document = get_ipo_document(session, issue_id, document_id)
-        if issue is None or document is None:
-            raise IpoNotFoundError(f"Document {document_id} was not found for IPO issue {issue_id}.")
-        revision = get_ipo_manual_revision(session, issue_id)
-        if revision is None:
-            raise IpoValidationError("IPO issue is missing its required manual baseline state.")
-        profile = get_latest_ipo_manual_extraction(session, issue_id)
-        return IpoManualEditContext(
-            issue=_issue_record(issue), document=_document_record(document), manual_revision=revision,
-            latest_profile=_manual_record(profile) if profile is not None else None,
-        )
+            if before[0] is None or before[1] is None:
+                raise IpoValidationError("IPO issue is missing its required manual baseline state.")
+            document = get_ipo_document(session, issue_id, document_id)
+            if document is None:
+                raise IpoNotFoundError(f"Document {document_id} was not found for IPO issue {issue_id}.")
+            profile = get_latest_ipo_manual_extraction(session, issue_id)
+            context = IpoManualEditContext(
+                issue=_issue_record(issue), document=_document_record(document), manual_revision=before[0],
+                latest_profile=_manual_record(profile) if profile is not None else None,
+            )
+            after = (get_ipo_manual_revision(session, issue_id), get_ipo_scoring_state_values(session, issue_id))
+        if after == before:
+            return context
+    raise IpoProposalConflictError(
+        "edit_context_changed", "The evidence changed repeatedly while loading. Reload the page and try again."
+    )
 
 
 def _check_manual_baseline(expected: int | None, current: int | None) -> None:
@@ -821,19 +836,29 @@ def _check_manual_baseline(expected: int | None, current: int | None) -> None:
         None if both generations are known and identical.
 
     Raises:
-        IpoProposalConflictError: For an unknown baseline or changed/missing state.
+        IpoProposalConflictError: For an unknown baseline, missing state
+            (``missing_manual_state``) or a changed generation.
 
     Beginner note:
         NULL means extraction never captured an authority baseline; zero is a
         trusted observation of empty history. Neither human review nor HIGH
-        confidence grants permission to overwrite a later correction.
+        confidence grants permission to overwrite a later correction. Missing
+        state gets its own code: "newer evidence exists" would send the admin
+        to reload for a revision that does not exist.
     """
     if expected is None:
         raise IpoProposalConflictError(
             "unknown_manual_baseline",
-            "This proposal has no trusted manual baseline. Reload and re-enter manual evidence.",
+            "This proposal has no trusted manual baseline. Reject it and re-run extraction, "
+            "or re-enter the evidence manually.",
         )
-    if current is None or expected != current:
+    if current is None:
+        raise IpoProposalConflictError(
+            "missing_manual_state",
+            "This IPO issue is missing its manual-revision state, so evidence cannot be saved safely. "
+            "Ask an administrator to check the issue's scoring state.",
+        )
+    if expected != current:
         raise IpoProposalConflictError(
             "manual_revision_changed",
             "Newer manual evidence exists. Reload and review before entering a fresh revision.",
@@ -2362,7 +2387,7 @@ def approve_extraction_proposal(
     reviewed_by_email: str,
     data_dir: Path | None = None,
     require_current_candidate: bool = False,
-    accept_authority_change: bool = False,
+    acknowledged_authority: Collection[str] = (),
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     audit_recorder: AuditRecorder = record_audit_event,
     session_factory: SessionFactory = session_scope,
@@ -2379,9 +2404,11 @@ def approve_extraction_proposal(
             confidence, review-reason and issue-term checks under the issue lock.
             False is the explicit human-review path and still checks the captured
             manual baseline, ownership, source identity, hashes and citations.
-        accept_authority_change: Explicit human acknowledgement of noncurrent or
-            ambiguous chronology, unknown prior source, or changed stored terms.
-            Has no effect in automatic mode and never bypasses baseline checks.
+        acknowledged_authority: Tokens from ``required_authority_acknowledgements``
+            that the human reviewer explicitly accepted (noncurrent or ambiguous
+            chronology, unknown prior source, changed stored terms). Every token
+            recomputed under the lock must be present. Has no effect in automatic
+            mode and never bypasses baseline checks.
         now: Callable returning an aware review timestamp.
         audit_recorder: Best-effort recorder invoked after the write commits.
         session_factory: Caller-owned transaction context factory.
@@ -2408,6 +2435,14 @@ def approve_extraction_proposal(
         race rolls the attempted revision back completely.
     """
     reviewer = _manual_email(reviewed_by_email)
+    if (
+        isinstance(acknowledged_authority, str)
+        or not isinstance(acknowledged_authority, Collection)
+        or not all(isinstance(token, str) for token in acknowledged_authority)
+    ):
+        # A bare string or a legacy boolean must never pass as acknowledgement.
+        raise IpoValidationError("Authority acknowledgements must be a collection of decision tokens.")
+    acknowledged = frozenset(acknowledged_authority)
     reviewed_at = now()
     if not isinstance(reviewed_at, dt.datetime) or reviewed_at.tzinfo is None:
         raise IpoValidationError(
@@ -2493,32 +2528,15 @@ def approve_extraction_proposal(
                 "changed before approval."
             )
         current_record = _document_record(current_document)
-        issue_term_values = {
-            field: Decimal(str(record.payload[field]))
-            for field in _ISSUE_TERM_FACT_FIELDS
-            if record.payload.get(field) is not None
-        }
-        inventory = [_document_record(row) for row in list_ipo_document_rows(session, record.issue_id)]
-        is_current = current_document_id(inventory) == current_record.id
-        latest_manual = get_latest_ipo_manual_extraction(session, record.issue_id)
-        dated_sources = {item.id: item for item in inventory
-                         if item.document_type in {"drhp", "rhp"} and item.filing_date is not None}
-        prior_source = (dated_sources.get(latest_manual.source_document_id)
-                        if latest_manual is not None and latest_manual.source_document_id is not None else None)
-        unknown_prior_source = latest_manual is not None and (
-            prior_source is None or prior_source.document_url != latest_manual.source_document_url
-            or prior_source.content_sha256 != latest_manual.source_content_sha256
-        )
-        current_issue = get_ipo_issue(session, record.issue_id)
-        if current_issue is None:
-            raise IpoNotFoundError(f"IPO issue {record.issue_id} was not found.")
-        conflicting_terms = any(
-            getattr(current_issue, field) is not None and getattr(current_issue, field) != proposed
-            for field, proposed in issue_term_values.items()
-        )
+        authority = _review_authority(session, record, current_record)
+        issue_term_values = authority.issue_term_values
+        inventory = authority.inventory
+        is_current = authority.is_current
+        unknown_prior_source = authority.unknown_prior_source
+        conflicting_terms = authority.conflicting_terms
         proposed_high = issue_term_values.get("price_band_high")
-        if current_issue.price_band_low is not None and proposed_high is not None and (
-            proposed_high < current_issue.price_band_low
+        if authority.price_band_low is not None and proposed_high is not None and (
+            proposed_high < authority.price_band_low
         ):
             raise IpoValidationError("The proposed cap price is below the recorded price-band floor.")
         # Every authority input is read after the shared lock and before inserting
@@ -2551,10 +2569,14 @@ def approve_extraction_proposal(
                 raise IpoProposalConflictError(
                     "conflicting_issue_terms", "Verified proposal terms conflict with the recorded issue."
                 )
-        elif (not is_current or unknown_prior_source or conflicting_terms) and accept_authority_change is not True:
+        elif not {decision.token for decision in authority.decisions} <= acknowledged:
+            # Every change recomputed under the lock must have been accepted.
+            # A newer prospectus or changed term since the reviewer looked
+            # yields a new token, so an old acknowledgement cannot cover it.
             raise IpoProposalConflictError(
                 "authority_decision_required",
-                "An explicit human decision is required for this source chronology or changed issue terms.",
+                "An explicit human decision is required for this source chronology or changed issue terms. "
+                "Reload the proposal to review the current authority changes.",
             )
         inserted = insert_ipo_manual_extraction(
             session,
@@ -2633,6 +2655,131 @@ def approve_extraction_proposal(
             session_factory=session_factory,
         )
     return revision
+
+
+@dataclass(frozen=True)
+class _AuthorityReview:
+    """Authority facts for one proposal, read inside the caller's transaction.
+
+    Beginner note:
+        Approval (under the issue lock) and the review page (a plain read) both
+        build this from the same code, so the page can never offer a different
+        set of decisions than the ones approval will demand.
+    """
+
+    issue_term_values: dict[str, Decimal]
+    inventory: list[IpoDocumentRecord]
+    is_current: bool
+    unknown_prior_source: bool
+    conflicting_terms: bool
+    price_band_low: Decimal | None
+    decisions: tuple[IpoAuthorityDecision, ...]
+
+
+def _review_authority(session: Any, record: IpoExtractionProposalRecord, source: IpoDocumentRecord) -> _AuthorityReview:
+    """Compute chronology, prior-source and issue-term authority for a proposal.
+
+    Args:
+        session: Caller-owned transaction (locked for approval, plain for display).
+        record: The pending proposal being reviewed.
+        source: The proposal's own registered source document.
+
+    Returns:
+        The facts automatic approval checks, plus the human decisions a reviewer
+        must acknowledge, each with a token naming exactly what would change.
+
+    Raises:
+        IpoNotFoundError: If the owning issue no longer exists.
+    """
+    issue_term_values = {
+        field: Decimal(str(record.payload[field]))
+        for field in _ISSUE_TERM_FACT_FIELDS
+        if record.payload.get(field) is not None
+    }
+    inventory = [_document_record(row) for row in list_ipo_document_rows(session, record.issue_id)]
+    current_id = current_document_id(inventory)
+    is_current = current_id == source.id
+    latest_manual = get_latest_ipo_manual_extraction(session, record.issue_id)
+    dated_sources = {item.id: item for item in inventory
+                     if item.document_type in {"drhp", "rhp"} and item.filing_date is not None}
+    prior_source = (dated_sources.get(latest_manual.source_document_id)
+                    if latest_manual is not None and latest_manual.source_document_id is not None else None)
+    unknown_prior_source = latest_manual is not None and (
+        prior_source is None or prior_source.document_url != latest_manual.source_document_url
+        or prior_source.content_sha256 != latest_manual.source_content_sha256
+    )
+    current_issue = get_ipo_issue(session, record.issue_id)
+    if current_issue is None:
+        raise IpoNotFoundError(f"IPO issue {record.issue_id} was not found.")
+    changed_terms = {
+        field: (getattr(current_issue, field), proposed)
+        for field, proposed in issue_term_values.items()
+        if getattr(current_issue, field) is not None and getattr(current_issue, field) != proposed
+    }
+    decisions: list[IpoAuthorityDecision] = []
+    if not is_current:
+        current_label = str(current_id) if current_id is not None else "ambiguous"
+        decisions.append(IpoAuthorityDecision(
+            token=f"noncurrent_source:proposal_document={source.id}:current={current_label}",
+            description=(
+                f"This proposal's prospectus (document #{source.id}) is not the current one; "
+                + (f"the current prospectus is document #{current_id}." if current_id is not None
+                   else "no single current prospectus can be determined from the filing dates.")
+            ),
+        ))
+    if unknown_prior_source and latest_manual is not None:
+        decisions.append(IpoAuthorityDecision(
+            token=f"unknown_prior_source:manual_revision={latest_manual.id}",
+            description=(
+                f"The latest saved evidence (revision #{latest_manual.id}) comes from a source whose "
+                "chronology cannot be verified."
+            ),
+        ))
+    for field, (stored, proposed) in sorted(changed_terms.items()):
+        decisions.append(IpoAuthorityDecision(
+            token=f"changed_issue_terms:{field}:{stored}->{proposed}",
+            description=f"The recorded {field.replace('_', ' ')} {stored} would change to {proposed}.",
+        ))
+    return _AuthorityReview(
+        issue_term_values=issue_term_values,
+        inventory=inventory,
+        is_current=is_current,
+        unknown_prior_source=unknown_prior_source,
+        conflicting_terms=bool(changed_terms),
+        price_band_low=current_issue.price_band_low,
+        decisions=tuple(decisions),
+    )
+
+
+def required_authority_acknowledgements(
+    proposal_id: int, *, session_factory: SessionFactory = session_scope
+) -> tuple[IpoAuthorityDecision, ...]:
+    """List the authority changes a human must accept before approving a proposal.
+
+    Args:
+        proposal_id: Pending proposal shown on the review page.
+        session_factory: Short read transaction factory.
+
+    Returns:
+        Decisions whose tokens the reviewer passes back as
+        ``acknowledged_authority``; empty when approval needs no acknowledgement.
+
+    Raises:
+        IpoNotFoundError: If the proposal or its issue no longer exists.
+
+    Beginner note:
+        This is the single source of truth for the review page's checkbox, so
+        the UI cannot drift from the policy approval enforces. Approval
+        recomputes the same decisions under the issue lock, so anything that
+        changes in between produces a token the reviewer has not accepted.
+    """
+    with session_factory() as session:
+        row = get_ipo_extraction_proposal(session, proposal_id)
+        if row is None:
+            raise IpoNotFoundError(f"Extraction proposal {proposal_id} was not found.")
+        if row.document is None:
+            return ()
+        return _review_authority(session, _extraction_proposal_record(row), _document_record(row.document)).decisions
 
 
 def reject_extraction_proposal(

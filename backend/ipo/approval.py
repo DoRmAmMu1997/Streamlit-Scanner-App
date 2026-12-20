@@ -58,6 +58,27 @@ class IpoManualEditContext:
             raise IpoValidationError("The edit source must belong to the selected issue.")
 
 
+@dataclass(frozen=True)
+class IpoAuthorityDecision:
+    """One authority change a human reviewer must explicitly accept.
+
+    Attributes:
+        token: Opaque identity of exactly what changes (which document is
+            current, which saved revision, which stored and proposed values).
+        description: Plain-language summary rendered to the reviewer.
+
+    Beginner note:
+        A bare "I accept" boolean could not say *what* was accepted, so a newer
+        prospectus registered between viewing and clicking Approve was silently
+        covered by an acknowledgement given for something else. Approval
+        recomputes these tokens under the issue lock and requires every one of
+        them to have been acknowledged, so a new or different change is refused.
+    """
+
+    token: str
+    description: str
+
+
 def same_source(left: IpoDocumentRecord, right: IpoDocumentRecord) -> bool:
     """Compare authority-bearing source identity, chronology and cache metadata.
 

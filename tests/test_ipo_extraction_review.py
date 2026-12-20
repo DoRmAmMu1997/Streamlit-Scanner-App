@@ -1401,7 +1401,6 @@ def test_unknown_or_stale_baseline_cannot_overwrite_manual_evidence(
     )
     with pytest.raises(repository.IpoProposalConflictError) as error:
         approve_extraction_proposal(proposal.id, reviewed_by_email="reviewer@example.com",
-                                    accept_authority_change=True,
                                     data_dir=tmp_path, session_factory=session_factory)
     assert error.value.code == ("unknown_manual_baseline" if unknown else "manual_revision_changed")
     assert len(repository.list_manual_extractions(issue.id, session_factory=session_factory)) == 1
@@ -1447,7 +1446,7 @@ def test_automatic_approval_rechecks_authority_before_any_evidence_write(
     with pytest.raises(repository.IpoProposalConflictError) as error:
         approve_extraction_proposal(
             proposal.id, reviewed_by_email="ipo-automation@screener.local",
-            require_current_candidate=True, accept_authority_change=True,
+            require_current_candidate=True,
             data_dir=tmp_path, session_factory=file_session_factory,
         )
     assert error.value.code == expected_code
@@ -1668,8 +1667,11 @@ def test_human_approval_requires_explicit_authority_change_decision(
     with pytest.raises(repository.IpoProposalConflictError, match="explicit"):
         approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
                                     data_dir=tmp_path, session_factory=file_session_factory)
+    tokens = [decision.token for decision in repository.required_authority_acknowledgements(
+        proposal.id, session_factory=file_session_factory)]
+    assert tokens, "the changed source/terms must require an explicit decision"
     approved = approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
-        accept_authority_change=True, data_dir=tmp_path, session_factory=file_session_factory)
+        acknowledged_authority=tokens, data_dir=tmp_path, session_factory=file_session_factory)
     assert approved.source_document_id == document.id
 
 
@@ -1743,10 +1745,17 @@ def test_two_proposals_with_same_baseline_commit_only_one_revision(
         """
         try:
             return repository.approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
-                accept_authority_change=True, data_dir=tmp_path, session_factory=session_factory)
+                acknowledged_authority=acknowledgements[proposal.id], data_dir=tmp_path,
+                session_factory=session_factory)
         except repository.IpoProposalConflictError as exc:
             return exc.code
 
+    # Decisions are captured before the race, exactly as a reviewer would see them.
+    acknowledgements = {
+        proposal.id: [decision.token for decision in repository.required_authority_acknowledgements(
+            proposal.id, session_factory=session_factory)]
+        for proposal in proposals
+    }
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(approve, proposals))
     assert sum(result == "manual_revision_changed" for result in results) == 1
@@ -1825,7 +1834,7 @@ def test_approval_rejects_a_source_url_relabelled_after_proposal_submission(
                                 {"document_url": "https://www.sebi.gov.in/relabelled.pdf"})
     with pytest.raises(IpoValidationError, match="source identity"):
         approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
-            accept_authority_change=True, data_dir=tmp_path, session_factory=file_session_factory)
+            data_dir=tmp_path, session_factory=file_session_factory)
 
 
 
@@ -1956,7 +1965,7 @@ def test_strict_approval_checks_only_current_pending_cap_cohort(
             not relax the separately requested automatic-approval policy.
         """
         return approve_extraction_proposal(selected.id, reviewed_by_email="ipo-automation@screener.local",
-            require_current_candidate=True, accept_authority_change=True,
+            require_current_candidate=True,
             data_dir=tmp_path, session_factory=file_session_factory)
     if competing_state == "pending":
         with pytest.raises(repository.IpoProposalConflictError) as error:
@@ -2111,3 +2120,149 @@ def test_competing_proposal_writer_waits_for_approval_state_lock(
         approve_extraction_proposal(competing.id, reviewed_by_email="ipo-automation@screener.local",
             require_current_candidate=True, data_dir=tmp_path, session_factory=file_session_factory)
     assert error.value.code == "manual_revision_changed"
+
+
+# --- Review follow-up regressions (PR #157 review) -------------------------------------------
+
+
+def test_acknowledgement_covers_only_the_changes_the_reviewer_saw(
+    file_session_factory, tmp_path: Path,
+) -> None:
+    """An acknowledgement given for one change cannot cover a later, different one.
+
+    Beginner note:
+        The old boolean accepted *any* noncurrent source, unknown prior source or
+        changed term. A reviewer who accepted a changed cap could therefore
+        approve older evidence over a newer RHP registered after the page
+        rendered. Tokens name exactly what changes, so the newer RHP yields a
+        token nobody accepted and approval is refused until the page reloads.
+    """
+    from backend.ipo import repository
+
+    issue, document, digest = _cached_document(file_session_factory, tmp_path)
+    repository.update_document(issue.id, document.id, IpoDocumentData(
+        document_type="rhp", document_url=document.document_url,
+        filing_date=dt.date(2025, 1, 1), source_confidence=Confidence.HIGH,
+    ), session_factory=file_session_factory)
+    proposal = _submit(issue.id, document.id, digest, file_session_factory, data_dir=tmp_path,
+        payload_overrides={"price_band_high": "242", "price_band_high_page": 1})
+    repository.update_issue(issue.id, replace(issue, price_band_high=Decimal("244")),
+                            session_factory=file_session_factory)
+    seen = [decision.token for decision in repository.required_authority_acknowledgements(
+        proposal.id, session_factory=file_session_factory)]
+    assert len(seen) == 1 and seen[0].startswith("changed_issue_terms:price_band_high:")
+
+    # A newer RHP arrives after the reviewer looked but before they click Approve.
+    create_document(issue.id, IpoDocumentData(document_type="rhp",
+        document_url="https://www.sebi.gov.in/newer.pdf", filing_date=dt.date(2025, 2, 1),
+        source_confidence=Confidence.HIGH), session_factory=file_session_factory)
+    with pytest.raises(repository.IpoProposalConflictError) as stale:
+        approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
+            acknowledged_authority=seen, data_dir=tmp_path, session_factory=file_session_factory)
+    assert stale.value.code == "authority_decision_required"
+    assert repository.list_manual_extractions(issue.id, session_factory=file_session_factory) == []
+
+    current = [decision.token for decision in repository.required_authority_acknowledgements(
+        proposal.id, session_factory=file_session_factory)]
+    assert any(token.startswith("noncurrent_source:") for token in current)
+    approved = approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
+        acknowledged_authority=current, data_dir=tmp_path, session_factory=file_session_factory)
+    assert approved.source_document_id == document.id
+
+
+@pytest.mark.parametrize("bad", [True, "changed_issue_terms:price_band_high:242->244", [1]])
+def test_acknowledgement_must_be_a_collection_of_tokens(
+    file_session_factory, tmp_path: Path, bad,
+) -> None:
+    """A legacy boolean or a bare string must never pass as acknowledgement."""
+    from backend.ipo import repository
+
+    issue, document, digest = _cached_document(file_session_factory, tmp_path)
+    proposal = _submit(issue.id, document.id, digest, file_session_factory, data_dir=tmp_path)
+    with pytest.raises(IpoValidationError, match="decision tokens"):
+        approve_extraction_proposal(proposal.id, reviewed_by_email="human@example.com",
+            acknowledged_authority=bad, data_dir=tmp_path, session_factory=file_session_factory)
+    assert repository.list_manual_extractions(issue.id, session_factory=file_session_factory) == []
+
+
+def test_missing_manual_state_is_not_reported_as_newer_evidence(file_session_factory, tmp_path: Path) -> None:
+    """Missing authority state needs its own code, not "newer evidence exists".
+
+    Beginner note:
+        Telling an admin to reload for a newer revision that does not exist
+        sends them in circles; the real problem is damaged issue state.
+    """
+    from backend.ipo import repository
+
+    with pytest.raises(repository.IpoProposalConflictError) as error:
+        repository._check_manual_baseline(0, None)
+    assert error.value.code == "missing_manual_state"
+    assert "Newer manual evidence" not in str(error.value)
+
+
+def test_edit_context_capture_takes_no_write_lock(file_session_factory, tmp_path: Path) -> None:
+    """Rendering the manual page must not issue an UPDATE.
+
+    Beginner note:
+        Capturing the edit context used to run a no-op UPDATE to lock the issue,
+        on every rerun of the admin page. On SQLite that is a database-wide
+        write lock; on PostgreSQL a dead tuple per render. Saves and approvals
+        keep their locked recheck, so the capture itself can stay read-only.
+    """
+    from sqlalchemy import event
+
+    from backend.ipo import repository
+
+    issue, document, _digest = _cached_document(file_session_factory, tmp_path)
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        """Collect every SQL statement issued during the capture."""
+        statements.append(statement)
+
+    with file_session_factory() as probe:
+        engine = probe.get_bind().engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        context = repository.load_manual_edit_context(issue.id, document.id, session_factory=file_session_factory)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert context.document.id == document.id
+    assert statements, "the capture should read state"
+    assert not any(statement.lstrip().upper().startswith("UPDATE") for statement in statements)
+
+
+def test_edit_context_capture_retries_instead_of_pairing_stale_state(
+    file_session_factory, tmp_path: Path, monkeypatch,
+) -> None:
+    """A save between the scalar reads forces a fresh capture, never a torn one.
+
+    Beginner note:
+        The capture reads the manual generation first and again at the end. A
+        revision committed in between changes the generation, so the capture
+        retries; it can never return the old generation with the new profile.
+    """
+    from backend.ipo import repository
+    from backend.ipo.scoring import state
+
+    monkeypatch.setattr(state, "_sleep", lambda _seconds: None)
+    issue, document, digest = _cached_document(file_session_factory, tmp_path)
+    first = repository.load_manual_edit_context(issue.id, document.id, session_factory=file_session_factory)
+    proposal = _submit(issue.id, document.id, digest, file_session_factory, data_dir=tmp_path)
+    data = repository._proposal_payload_to_manual_data(proposal.payload, document.id)
+    real = repository.get_latest_ipo_manual_extraction
+    saved: list[bool] = []
+
+    def save_during_capture(session, issue_id):
+        """Commit a manual revision after the first scalar read, once."""
+        if not saved:
+            saved.append(True)
+            repository.submit_manual_extraction(issue.id, data, entered_by_email="human@example.com",
+                expected_context=first, data_dir=tmp_path, session_factory=file_session_factory)
+        return real(session, issue_id)
+
+    monkeypatch.setattr(repository, "get_latest_ipo_manual_extraction", save_during_capture)
+    captured = repository.load_manual_edit_context(issue.id, document.id, session_factory=file_session_factory)
+    assert saved == [True]
+    assert captured.manual_revision == first.manual_revision + 1
+    assert captured.latest_profile is not None

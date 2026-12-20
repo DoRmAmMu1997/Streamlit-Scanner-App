@@ -696,10 +696,46 @@ def test_review_section_approves_with_the_reviewer_identity(monkeypatch) -> None
     context = _draft_context(3)
     monkeypatch.setattr(ipo_manual_page, "load_manual_edit_context", lambda *_args: context)
     monkeypatch.setattr(ipo_manual_page, "list_documents", lambda *_args: [context.document])
+    monkeypatch.setattr(ipo_manual_page, "required_authority_acknowledgements", lambda *_args: ())
     ipo_manual_page._render_proposal_review(ADMIN)
 
     assert approvals[0]["proposal_id"] == proposal.id
     assert approvals[0]["reviewed_by_email"] == "admin@example.com"
+    assert approvals[0]["acknowledged_authority"] == ()
+
+
+def test_review_section_passes_back_exactly_the_decisions_it_showed(monkeypatch) -> None:
+    """The page must render the backend's decisions and return their tokens.
+
+    Beginner note:
+        The page used to re-derive the authority policy itself and pass a bare
+        "accept" boolean. Rendering the backend's decision list keeps the two
+        from drifting, and passing tokens binds the click to what was shown.
+    """
+    from backend.ipo.approval import IpoAuthorityDecision
+
+    class _CheckingFake(_ReviewFakeStreamlit):
+        def checkbox(self, _label, *, key: str, **_kwargs) -> bool:
+            """Model the reviewer ticking the acknowledgement."""
+            return True
+
+    proposal = _proposal_record(baseline_manual_revision=0)
+    fake_st = _CheckingFake(button_clicks={f"ipo_proposal_approve_{proposal.id}": True})
+    approvals: list[dict[str, Any]] = []
+    decisions = (
+        IpoAuthorityDecision("changed_issue_terms:price_band_high:242->244", "The recorded cap would change."),
+        IpoAuthorityDecision("noncurrent_source:proposal_document=1:current=2", "Document #1 is not current."),
+    )
+    monkeypatch.setattr(ipo_manual_page, "st", fake_st)
+    monkeypatch.setattr(ipo_manual_page, "list_extraction_proposals", lambda **_kwargs: [proposal])
+    monkeypatch.setattr(ipo_manual_page, "load_manual_edit_context", lambda *_args: _draft_context(3))
+    monkeypatch.setattr(ipo_manual_page, "required_authority_acknowledgements", lambda *_args: decisions)
+    monkeypatch.setattr(ipo_manual_page, "approve_extraction_proposal",
+                        lambda proposal_id, **kwargs: approvals.append(kwargs) or SimpleNamespace(id=7))
+
+    ipo_manual_page._render_proposal_review(ADMIN)
+
+    assert approvals[0]["acknowledged_authority"] == tuple(decision.token for decision in decisions)
     assert any("revision #42" in message for message in fake_st.successes)
     assert any("total\\_debt" in warning for warning in fake_st.warnings)
     assert fake_st.json_payloads == [dict(proposal.payload)]
@@ -895,6 +931,8 @@ def test_review_read_failure_disables_approval_after_context_load(monkeypatch) -
         """
         raise RuntimeError("fixture inventory unavailable")
     monkeypatch.setattr(ipo_manual_page, "list_documents", unavailable)
+    # The authority decisions are now the page's second read.
+    monkeypatch.setattr(ipo_manual_page, "required_authority_acknowledgements", unavailable)
     approvals = []
     def approve(*_args, **_kwargs):
         """Return a revision so only an unauthorized call fails the assertion."""

@@ -21,7 +21,7 @@ import streamlit as st
 
 from backend.auth.session import AuthenticatedUser
 from backend.config import get_settings
-from backend.ipo.approval import IpoManualEditContext, current_document_id, same_source
+from backend.ipo.approval import IpoManualEditContext, same_source
 from backend.ipo.manual_extraction import (
     IpoAmountUnit,
     IpoManualExtractionData,
@@ -47,6 +47,7 @@ from backend.ipo.repository import (
     list_manual_extractions,
     load_manual_edit_context,
     reject_extraction_proposal,
+    required_authority_acknowledgements,
     submit_manual_extraction,
 )
 from ui.common import _neutralize_markdown, _redact_secrets
@@ -426,41 +427,35 @@ def _render_proposal_review(authenticated_user: AuthenticatedUser) -> None:
         st.json(dict(proposal.payload))
 
     review_ready = False
-    accept_authority_change = False
+    acknowledged_authority: tuple[str, ...] = ()
     if proposal.baseline_manual_revision is None or proposal.document_id is None:
-        st.warning("This proposal has no trusted manual baseline. "
-                   "Use fresh manual review below; rejection remains available.")
+        st.warning("This proposal has no trusted manual baseline, so it cannot be approved. "
+                   "Reject it, then re-run extraction to draft a fresh one (or enter the evidence "
+                   "manually below).")
     else:
         try:
             context = load_manual_edit_context(proposal.issue_id, proposal.document_id)
             review_ready = context.manual_revision == proposal.baseline_manual_revision
             if not review_ready:
-                st.warning("Newer manual evidence exists. Reload and re-enter reviewed evidence below; "
-                           "this draft cannot be approved.")
+                st.warning("Newer manual evidence exists, so this proposal cannot be approved. "
+                           "Reject it, then re-run extraction to draft a fresh one (or re-enter "
+                           "reviewed evidence below).")
             else:
-                inventory = list_documents(proposal.issue_id)
-                cap = proposal.payload.get("price_band_high")
-                changed_cap = cap is not None and context.issue.price_band_high is not None and (
-                    Decimal(str(cap)) != context.issue.price_band_high
-                )
-                previous = context.latest_profile
-                source = next((item for item in inventory if previous is not None
-                               and item.id == previous.source_document_id), None)
-                unknown_previous = previous is not None and (
-                    source is None or source.filing_date is None
-                    or source.document_url != previous.source_document_url
-                    or source.content_sha256 != previous.source_content_sha256
-                )
-                if current_document_id(inventory) != proposal.document_id or changed_cap or unknown_previous:
+                # One backend policy decides which changes need acknowledgement;
+                # the page renders it instead of re-deriving the rules itself.
+                decisions = required_authority_acknowledgements(proposal.id)
+                if decisions:
                     st.warning("Review this source's chronology and the recorded issue terms "
                                "before replacing evidence.")
-                    st.caption(_neutralize_markdown(_redact_secrets(
-                        f"Recorded cap: {context.issue.price_band_high}; proposed cap: {cap or 'unchanged'}."
-                    )))
-                    accept_authority_change = st.checkbox(
-                        "I explicitly accept this source and any changed issue terms after reviewing them",
+                    for decision in decisions:
+                        st.caption(_neutralize_markdown(_redact_secrets(decision.description)))
+                    accepted = st.checkbox(
+                        "I explicitly accept these authority changes after reviewing them",
                         key=f"ipo_proposal_authority_{proposal.id}",
                     )
+                    # Pass back exactly what was shown: approval refuses any
+                    # change that appeared after this render.
+                    acknowledged_authority = tuple(decision.token for decision in decisions) if accepted else ()
                 st.caption("The manual baseline is current. "
                            "Source bytes and citations will be checked again on approval.")
         except Exception:  # noqa: BLE001 - a failed authority read must disable approval without leaking storage details.
@@ -488,7 +483,7 @@ def _render_proposal_review(authenticated_user: AuthenticatedUser) -> None:
             revision = approve_extraction_proposal(
                 proposal.id,
                 reviewed_by_email=authenticated_user.email,
-                accept_authority_change=accept_authority_change,
+                acknowledged_authority=acknowledged_authority,
                 data_dir=get_settings().data_dir,
             )
         except (IpoValidationError, IpoNotFoundError) as exc:
