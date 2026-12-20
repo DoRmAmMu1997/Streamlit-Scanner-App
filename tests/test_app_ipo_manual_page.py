@@ -718,6 +718,13 @@ def test_review_section_passes_back_exactly_the_decisions_it_showed(monkeypatch)
     from backend.ipo.approval import IpoAuthorityDecision
 
     class _CheckingFake(_ReviewFakeStreamlit):
+        """Review fake whose acknowledgement checkbox is ticked.
+
+        Beginner note:
+            The base fake has no checkbox because earlier scenarios never
+            needed an authority decision; this one models a reviewer accepting.
+        """
+
         def checkbox(self, _label, *, key: str, **_kwargs) -> bool:
             """Model the reviewer ticking the acknowledgement."""
             return True
@@ -733,8 +740,12 @@ def test_review_section_passes_back_exactly_the_decisions_it_showed(monkeypatch)
     monkeypatch.setattr(ipo_manual_page, "list_extraction_proposals", lambda **_kwargs: [proposal])
     monkeypatch.setattr(ipo_manual_page, "load_manual_edit_context", lambda *_args: _draft_context(3))
     monkeypatch.setattr(ipo_manual_page, "required_authority_acknowledgements", lambda *_args: decisions)
-    monkeypatch.setattr(ipo_manual_page, "approve_extraction_proposal",
-                        lambda proposal_id, **kwargs: approvals.append(kwargs) or SimpleNamespace(id=7))
+    def _approve(proposal_id: int, **kwargs: Any) -> SimpleNamespace:
+        """Record the approval keyword arguments and return a revision-like object."""
+        approvals.append(kwargs)
+        return SimpleNamespace(id=7)
+
+    monkeypatch.setattr(ipo_manual_page, "approve_extraction_proposal", _approve)
 
     ipo_manual_page._render_proposal_review(ADMIN)
 
