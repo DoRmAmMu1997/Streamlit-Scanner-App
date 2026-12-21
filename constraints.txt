@@ -25,7 +25,7 @@ PyYAML==6.0.5
 beautifulsoup4==4.15.0
 lxml==6.2.1
 pdfplumber==0.11.11
-claude-agent-sdk==0.2.198
+claude-agent-sdk==0.2.199
 SQLAlchemy==2.1.10
 # Keep Alembic pinned with SQLAlchemy so local migrations and CI use the same
 # migration behavior every time.
@@ -42,10 +42,10 @@ bandit==1.9.4
 pip-audit==2.10.1
 mypy==2.5.0
 types-requests==2.33.0.20261030
-types-PyYAML==6.0.12.20261216
+types-PyYAML==6.0.12.20261217
 # pandas-stubs tracks the pinned pandas 3.1 series (QUAL-006); types-pytz is
 # its declared dependency.
 pandas-stubs==3.1.2.261202
-types-pytz==2026.6.0.20261216
+types-pytz==2026.6.0.20261217
 pytest-cov==7.1.0
 pre-commit==4.7.0
