@@ -42,7 +42,7 @@ bandit==1.9.4
 pip-audit==2.10.1
 mypy==2.5.0
 types-requests==2.33.0.20261030
-types-PyYAML==6.0.12.20261216
+types-PyYAML==6.0.12.20261217
 # pandas-stubs tracks the pinned pandas 3.1 series (QUAL-006); types-pytz is
 # its declared dependency.
 pandas-stubs==3.1.2.261202
