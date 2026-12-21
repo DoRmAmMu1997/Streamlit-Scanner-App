@@ -37,7 +37,7 @@ psycopg-binary==3.3.10
 
 # Developer and CI verification tools.
 pytest==9.2.0
-ruff==0.17.7
+ruff==0.17.8
 bandit==1.9.4
 pip-audit==2.10.1
 mypy==2.5.0
