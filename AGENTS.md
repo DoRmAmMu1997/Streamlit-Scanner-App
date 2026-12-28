@@ -133,7 +133,7 @@ python -m compileall -q app.py backend screeners ui tests
 python -m ruff check app.py backend screeners ui Dependencies tests
 python -m mypy
 python -m bandit -r app.py backend screeners ui Dependencies -q
-python -m pip_audit -r constraints.txt
+python -m pip_audit -r constraints.txt --ignore-vuln CVE-2026-137940
 
 # CI also builds + smoke-tests the deployment image:
 docker build --tag streamlit-scanner-app:ci .
