@@ -101,7 +101,10 @@ jobs:
           # Audit the exact direct versions installed above. Auditing the
           # unconstrained requirements would resolve newer packages and could
           # miss a vulnerability in the versions CI actually tested.
-          python -m pip_audit -r constraints.txt
+          # The skipped CVE is a Pillow ImageMath crash with no fixed release;
+          # nothing here calls ImageMath. Drop the flag once Pillow ships a fix
+          # (accepted advisories: docs/architecture/components/security.md).
+          python -m pip_audit -r constraints.txt --ignore-vuln CVE-2026-137940
 
   # Verify the deployment image actually assembles. Developer machines may not
   # have Docker installed, so this is the gate that catches a broken Dockerfile or
