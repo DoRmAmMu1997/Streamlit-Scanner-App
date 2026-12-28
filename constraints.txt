@@ -10,8 +10,8 @@
 # streamlit 1.58 is the floor for pandas 3.x: 1.55 caps pandas<3, so the two
 # pins move together. 1.58 also makes starlette/uvicorn required rather than
 # optional extras, and drops tornado.
-streamlit==1.68.0
-authlib==1.9.12
+streamlit==1.69.0
+authlib==1.10.0
 pandas==3.1.2
 numpy==2.5.5
 pyarrow==26.0.1
@@ -25,15 +25,15 @@ PyYAML==6.0.5
 beautifulsoup4==4.15.0
 lxml==6.2.1
 pdfplumber==0.11.11
-claude-agent-sdk==0.2.199
+claude-agent-sdk==0.2.205
 SQLAlchemy==2.1.10
 # Keep Alembic pinned with SQLAlchemy so local migrations and CI use the same
 # migration behavior every time.
 alembic==1.20.1
 # `psycopg[binary]` installs both distributions; pin each one so CI and
 # deployments use the same PostgreSQL driver implementation.
-psycopg==3.3.10
-psycopg-binary==3.3.10
+psycopg==3.3.11
+psycopg-binary==3.3.11
 
 # Developer and CI verification tools.
 pytest==9.2.0
@@ -46,6 +46,6 @@ types-PyYAML==6.0.12.20261223
 # pandas-stubs tracks the pinned pandas 3.1 series (QUAL-006); types-pytz is
 # its declared dependency.
 pandas-stubs==3.1.2.261202
-types-pytz==2026.6.0.20261217
+types-pytz==2026.6.0.20261223
 pytest-cov==7.1.0
 pre-commit==4.7.0
