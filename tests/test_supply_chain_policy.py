@@ -57,12 +57,15 @@ CI_COMMANDS = (
     "python -m ruff check app.py backend screeners ui Dependencies tests",
     "python -m mypy",
     "python -m bandit -r app.py backend screeners ui Dependencies -q",
-    "python -m pip_audit -r constraints.txt",
+    "python -m pip_audit -r constraints.txt --ignore-vuln CVE-2026-137940",
     "docker build --tag streamlit-scanner-app:ci .",
     "docker compose config",
     "docker compose up --build --wait --wait-timeout 180",
     "docker compose down --volumes --remove-orphans",
 )
+# Advisories the CI audit may skip. Each needs a row in the accepted-advisories
+# table in docs/architecture/components/security.md; remove it once a fix ships.
+ACCEPTED_ADVISORIES = frozenset({"CVE-2026-137940"})
 DEVELOPMENT_TOOLS = frozenset(
     {"pytest", "pytest-cov", "ruff", "bandit", "pip-audit", "mypy", "pre-commit"}
 )
@@ -184,7 +187,7 @@ def test_ci_workflow_runs_quality_and_dependency_security_checks():
     assert "python -m ruff check app.py backend screeners ui Dependencies tests" in text
     assert "python -m mypy" in text
     assert "python -m bandit -r app.py backend screeners ui Dependencies -q" in text
-    assert "python -m pip_audit -r constraints.txt" in text
+    assert "python -m pip_audit -r constraints.txt --ignore-vuln CVE-2026-137940" in text
     assert "docker build --tag streamlit-scanner-app:ci ." in text
     assert "Copy Compose environment template" in text
     assert "Copy Streamlit secrets template" in text
@@ -192,6 +195,30 @@ def test_ci_workflow_runs_quality_and_dependency_security_checks():
     assert "docker compose up --build --wait --wait-timeout 180" in text
     assert "docker compose down --volumes --remove-orphans" in text
     assert "python -m pip_audit -r requirements.txt -r requirements-dev.txt" not in text
+
+
+def test_audit_skips_only_documented_and_unreachable_advisories():
+    """A skipped advisory must be on the reviewed list, documented, and still unreachable.
+
+    Beginner note:
+    ``--ignore-vuln`` silences the audit for good, so an entry added in a hurry
+    could hide a real problem. CVE-2026-137940 is acceptable only because nothing
+    here calls Pillow's ``ImageMath``; using it would make the skip unsafe, so
+    that fails this test too.
+    """
+    workflow = (ROOT / ".github" / "workflows" / "quality-and-security.yml").read_text(encoding="utf-8")
+    security_doc = (ROOT / "docs" / "architecture" / "components" / "security.md").read_text(encoding="utf-8")
+
+    skipped = re.findall(r"--ignore-vuln[ =](\S+)", workflow)
+    assert sorted(skipped) == sorted(ACCEPTED_ADVISORIES)
+    for advisory in ACCEPTED_ADVISORIES:
+        assert advisory in security_doc
+
+    sources = [ROOT / "app.py"]
+    for package in ("backend", "screeners", "ui", "Dependencies"):
+        sources.extend((ROOT / package).rglob("*.py"))
+    users = [path.relative_to(ROOT).as_posix() for path in sources if "ImageMath" in path.read_text(encoding="utf-8")]
+    assert users == []
 
 
 def test_deployed_python_is_tested_and_static_checks_target_the_oldest_leg():
@@ -616,7 +643,7 @@ def test_readme_documents_local_quality_and_security_commands():
     assert "python -m compileall -q app.py backend screeners ui tests" in text
     assert "python -m ruff check app.py backend screeners ui Dependencies tests" in text
     assert "python -m bandit -r app.py backend screeners ui Dependencies -q" in text
-    assert "python -m pip_audit -r constraints.txt" in text
+    assert "python -m pip_audit -r constraints.txt --ignore-vuln CVE-2026-137940" in text
     assert "python -m pre_commit validate-config .pre-commit-config.yaml" in text
     assert "python -m pre_commit run --all-files" in text
     assert "requirements-optional.txt" in text
