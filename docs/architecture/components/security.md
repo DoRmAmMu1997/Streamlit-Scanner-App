@@ -200,6 +200,19 @@ split across a leaf string and a deeply nested sibling. These are intentionally
 left to the structural backstops above rather than chased with ever-broader
 regexes (which raise the false-positive rate and block legitimate evaluations).
 
+### Accepted dependency advisories
+
+CI audits `constraints.txt` with pip-audit and fails on any advisory not listed
+here. Each entry needs a reason it cannot affect this app and a condition for
+removing it.
+
+| Advisory | Package | Why it is accepted | Remove when |
+|---|---|---|---|
+| CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, medium) | Pillow ≤ 13.0.0, pulled in by Streamlit and pdfplumber | A crafted image can crash an `ImageMath` divide or modulo. Neither this app, Streamlit nor pdfplumber references `ImageMath`, and no fixed release exists (checked 2026-12-28). | Pillow ships a fix: raise the pin if needed, then drop `--ignore-vuln` from the workflow, the docs and `ACCEPTED_ADVISORIES`. |
+
+`test_audit_skips_only_documented_and_unreachable_advisories` fails if CI skips
+an advisory missing from this list, or if application code starts using `ImageMath`.
+
 ## 4. Key design decisions & trade-offs
 
 | Decision | Rationale | Alternative rejected |
